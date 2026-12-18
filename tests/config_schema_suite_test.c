@@ -2654,7 +2654,8 @@ static void test_configuration_prepared(void)
 
     uint8_t *file = malloc((size_t)st.st_size), *again = malloc((size_t)st.st_size);
     CHECK(file && again && pread(fd, file, (size_t)st.st_size, 0) == st.st_size && close(fd) == 0);
-    CHECK(gb_get_u32(file + 4) == 36);
+    /* The bit flip at offset 4 below turns this into the retired boolean popup format. */
+    CHECK(gb_get_u32(file + 4) == 37);
     CHECK(gb_declarations_prepare_file(&fd, bytes, 1 << 26, &error) == 0 &&
           pread(fd, again, (size_t)st.st_size, 0) == st.st_size &&
           !memcmp(file, again, (size_t)st.st_size) && close(fd) == 0);
