@@ -3688,6 +3688,70 @@ static void test_follower_240hz_zero_relayout()
 }
 #include "glass_fixture.h"
 
+// Independent optical reference for the nested live compositor test. Use the
+// unmodified scene captured before mapping the popup as the worker's output
+// wallpaper. The test composites these premultiplied BGRA bytes over it.
+static void software_popup(char **args)
+{
+    unsigned w = 0, h = 0, scale = 0, ww = 0, wh = 0;
+    int x = 0, y = 0;
+    CHECK(std::sscanf(args[0], "%u %u %u %d %d %u %u", &w, &h, &scale, &x, &y, &ww, &wh) == 7);
+    CHECK(w && h && ww && wh && w <= ww && h <= wh && scale >= 120 && scale <= 960 && ww <= 32768 &&
+          wh <= 32768);
+    constexpr uint64_t id = 872;
+    gb_text_geometry t{};
+    t.identity = id;
+    t.width = w;
+    t.height = h;
+    t.scale = scale;
+    t.pixel_width = gb_scale_extent(scale, w);
+    t.pixel_height = gb_scale_extent(scale, h);
+    t.stride = t.pixel_width * 4;
+    int scene = build_glass_scene_fd(args[1], id, 1, w, h, scale, &t.face);
+    int fd = open(args[2], O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    auto &f = t.face.feedback;
+    unsigned contact = 0;
+    CHECK(std::sscanf(args[3], "%u %f %f %f %f %f %f %f", &contact, &f.x, &f.y, &f.press_x,
+                      &f.press_y, &f.lift, &f.glow, &f.spread) == 8);
+    f.contact = (gb_glass_contact)contact;
+    // The input is a framebuffer, already projected to native pixels.
+    // Give the foreground and its reference viewport the same 24.8
+    // mapping so their projection cancels exactly, including at 1.2x.
+    double sx = gb_scale_source_extent(scale, w, t.pixel_width) / (256. * w);
+    double sy = gb_scale_source_extent(scale, h, t.pixel_height) / (256. * h);
+    gb_surface_backdrop bd{-1, 1, ww, wh, w, h, scale, x / sx, y / sy};
+    gb_renderer *renderer = nullptr;
+    gb_render_service *svc = nullptr;
+    CHECK(!gb_renderer_create(&renderer, 16 << 20));
+    CHECK(!gb_render_service_create(&svc, renderer, 16 << 20, 128 << 20));
+    size_t bytes = (size_t)t.stride * t.pixel_height;
+    size_t capacity = GB_RENDER_CONTROL + bytes + 4096;
+    int arena = memfd_create("glass-popup", MFD_CLOEXEC);
+    CHECK(arena >= 0 && !ftruncate(arena, (off_t)capacity));
+    uint8_t op[GB_RENDER_FRAME_BYTES];
+    uint64_t seq = 0;
+    auto send = [&](uint32_t length, int resource) {
+        gb_render_result result{};
+        gb_render_service_execute(svc, arena, capacity, op, length, resource, ++seq, &result);
+        CHECK(!result.error);
+    };
+    CHECK(!gb_render_scene_meta(op, GB_RENDER_SCENE_LOAD, id, 1));
+    send(GB_RENDER_META_BYTES, scene);
+    CHECK(!gb_render_scene_backdrop(op, id, &bd));
+    send(GB_RENDER_BACKDROP_BYTES, fd);
+    CHECK(!gb_render_scene_frame(op, &t, 1));
+    send(GB_RENDER_FRAME_BYTES, -1);
+    std::vector<uint8_t> pixels(bytes);
+    CHECK(pread(arena, pixels.data(), bytes, GB_RENDER_CONTROL) == (ssize_t)bytes);
+    CHECK(std::fwrite(pixels.data(), 1, bytes, stdout) == bytes);
+    close(arena);
+    close(scene);
+    close(fd);
+    gb_render_service_destroy(svc);
+    gb_renderer_destroy(renderer);
+}
+
 static void software_glass_fixtures(const char *directory)
 {
     glass_targets([&](glass_target output) {
@@ -4228,6 +4292,7 @@ static void test_liquid_glass_wallpaper_and_live_blur()
     replay({});
     CHECK(!std::memcmp(rest.data(), pxf + GB_RENDER_CONTROL, rest.size()));
     CHECK(rr.opaque_regions.length);
+    check_delegated_popup(target.face, first, pxf + GB_RENDER_CONTROL, w, h, replay);
     target.face.interactive = false;
     target.face.material.tint_amount = 1;
     replay({});
@@ -4549,6 +4614,11 @@ static void run()
 
 int main(int argc, char **argv)
 {
+    if (argc == 6 && !std::strcmp(argv[1], "--glass-popup")) {
+        suite_scene_wave1_sw::software_popup(argv + 2);
+        gb_renderer_purge_caches();
+        return 0;
+    }
     if (argc == 3 && !std::strcmp(argv[1], "--glass-frames")) {
         suite_scene_wave1_sw::software_glass_fixtures(argv[2]);
         gb_renderer_purge_caches();

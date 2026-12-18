@@ -1,4 +1,4 @@
-// Shared by Graphite (SkRuntimeEffect) and the software material rasterizer.
+// Shared by Graphite (SkRuntimeEffect), software and compositor GLES.
 // Coordinates are pixel centers. All samplers return raw sRGB, as in the
 // QuartzCore BGRA8 render passes. Only the final premultiplied pixel goes
 // through Skia color management.
@@ -72,7 +72,7 @@ float3 inline_field(float2 pos) {
 
 float3 eval_glass_sdf(float2 pos) {
     if (u_p[0].y > 0.5) {
-        float3 field = float4(sdf_glass.eval(pos - u_p[4].xy)).xyz;
+        float3 field = float4(sample_field(pos - u_p[4].xy)).xyz;
         field.x *= u_p[1].z;
         return field;
     }
@@ -97,7 +97,7 @@ float control_distance(float2 pos, float4 box, float4 shape) {
     float2 c = max((abs(pos - box.xy) - box.zw) / k + 1.0, 0.0);
     float hi = max(c.x, c.y);
     float t = hi > 0.0 ? sat1(min(c.x, c.y) / hi) : 0.0;
-    float poly = (((3.15601 - t * 0.926054) * t - 3.64122) * t + 1.26803) * t + 0.268531;
+    /*@precise*/ float poly = (((3.15601 - t * 0.926054) * t - 3.64122) * t + 1.26803) * t + 0.268531;
     float continuous = length(c) - 1.0 / (1.0 - t * t * poly);
     float circle = length(max(c * 1.528665 - 0.528665, 0.0)) * 0.65416557 - 0.65416557;
     return near_half(mix(continuous, circle, c.y > c.x ? shape.y : shape.z)) * k;
@@ -277,13 +277,13 @@ half4 main(float2 coord) {
                                      shadow, ring, edge, u_p[3].z, 1.0));
 
     if (u_p[3].w != 0.0 || u_p[12].w > 0.0) {
-        float3 base = o.w < 1.0 ? float4(original.eval(fragCoord - u_p[4].zw)).xyz : float3(0.0);
+        float3 base = o.w < 1.0 ? float4(sample_original(fragCoord - u_p[4].zw)).xyz : float3(0.0);
         o = quant_u8(control_light(o, fragCoord, dist, base));
     }
     if (hl > 0.0001) {
         float3 dst = o.xyz;
         if (o.w < 1.0) {
-            dst += (1.0 - o.w) * float4(original.eval(fragCoord - u_p[4].zw)).xyz;
+            dst += (1.0 - o.w) * float4(sample_original(fragCoord - u_p[4].zw)).xyz;
         }
         float3 lit = apply_cm(dst, u_p[5], u_p[6], u_p[7]);
         // Resolve the headroom gain against the real destination before
@@ -294,7 +294,7 @@ half4 main(float2 coord) {
     }
     if (o.x > o.w || o.y > o.w || o.z > o.w) {
         if (u_p[1].w > 0.5) {
-            float3 base = float4(original.eval(fragCoord - u_p[4].zw)).xyz;
+            float3 base = float4(sample_original(fragCoord - u_p[4].zw)).xyz;
             return half4(quant_u8(float4(o.xyz + (1.0 - o.w) * base, 1.0)));
         }
         o.xyz = min(o.xyz, float3(o.w));

@@ -4,7 +4,7 @@ A Wayland status bar and wallpaper presenter in C23 targeting **Linux 6.18+**, r
 
 ## Highlights
 
-- **Liquid Glass.** Set `glass style=regular appearance=dark tint_amount=0.5 interactive=#true` on an output. Gaybar refracts its own wallpaper under a docked bar and requests compositor blur on live desktop surfaces. Controls can respond to hover and clicks. [Examples and macOS 27 measurements](docs/liquid-glass.md).
+- **Liquid Glass.** Use `interactive=view` for a continuous bar with independently responsive controls. Gaybar can refract its own wallpaper. The [opt-in niri build](integrations/niri/README.md) also refracts live windows under popups. Try `nix run .#glass-live-check -- --demo` in a Wayland session. [Material options and macOS 27 measurements](docs/liquid-glass.md).
 - **Zero-config launch & transactional live reload**: Running `gaybar` discovers `$XDG_CONFIG_HOME/gaybar/config.kdl` (`~/.config/gaybar/config.kdl` -> `$XDG_CONFIG_DIRS/gaybar/config.kdl`) or launches a self-contained `<builtin:default>` bar (`renderer = "auto"`, `color_policy = "auto"`). Run `gaybar init`, validate with `gaybar check --output DP-1 --winners` (`rustc`-style `file:line:col` carets + AOT/style preflight), and apply live edits with `gaybar reload` (`SIGHUP`) with `.save`/`.restore` provider state handoff and zero blank frames.
 - **Desktop-grade Wayland popups & `:hover` / `:active` styling**: Supports `row`, `column`, `grid`, `overlay`, smooth/discrete/touch `scroll`, and seat-grabbed `xdg_popup` views, conditional view-node `when` predicates, CSS Color 4 (`oklch`, `display-p3`, `rec2020`, linear HDR), `linear-gradient(...)`, borders, `box_shadow`, `:hover` & `:active` visual state overrides (with O(depth) ancestor propagation and zero-dirty pointer motion on static nodes), and cubic-bezier transitions.
 - **Bundled WAMR providers (`libexec/gaybar/modules/`)**:
@@ -77,13 +77,13 @@ bash scripts/vm/aarch64-run.sh aarch64
 
 - [Architecture & wire artifacts](docs/architecture.md)
 - [Linux 6.18 raw `io_uring` reactor](docs/reactor.md)
-- [Configuration, CLI, `GDC1` v35 & live reload](docs/configuration.md)
+- [Configuration, CLI, `GDC1` v37 & live reload](docs/configuration.md)
 - [WAMR worker runtime, AOT `.gba` cache & ABI 15 broker](docs/runtime-abi.md)
 - [Retained view snapshots, layout geometry & visual styling](docs/scene-and-styling.md)
 - [Measured layout, text, configuration and material results](docs/qualification.md)
 - [Skia Graphite Vulkan, Software F16, damage & HDR color](docs/rendering-and-color.md)
 - [Per-output wallpapers, image preparation and transitions](docs/wallpaper.md)
-- [Unified output-aligned wallpaper & live-blur Liquid Glass](docs/liquid-glass.md)
+- [Liquid Glass for bars and popups](docs/liquid-glass.md)
 - [Wayland layer surfaces, auto-sized popups, keyboard & IME](docs/wayland-and-popups.md)
 - [System (`cpu`, `memory`) & `datetime` providers](docs/providers-system-datetime.md)
 - [MPD playback, Unix sockets, controls & cover art (`mpd.wasm`)](docs/providers-mpd.md)

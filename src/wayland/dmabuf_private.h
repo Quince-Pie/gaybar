@@ -875,6 +875,8 @@ int gb_dmabuf_frame_finish(struct gb_dmabuf_import *i, const struct gb_frame *fr
         return -ESTALE;
     if (v->shell->input && v->shell->input->capturing)
         return -EDEADLK;
+    if (!outcome && !live_glass_ready(v, frame))
+        outcome = -ENOTSUP;
     r = outcome ? outcome
                 : gpu_commit(i, frame, generation, point, point, i->reactor, i->owner, -1, text,
                              base, positions, damage);

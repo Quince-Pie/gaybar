@@ -154,7 +154,7 @@ lib_objs := $(filter-out $(app_objs) $(builddir)/worker_main.o $(builddir)/compi
 prod_archive := $(builddir)/libgaybar.a
 
 protocol_dir := $(builddir)/protocol-gen
-protocol_names := ext-background-effect-v1 wlr-layer-shell-unstable-v1 fractional-scale-v1 viewporter xdg-shell presentation-time cursor-shape-v1 tablet-unstable-v2 text-input-unstable-v3 linux-dmabuf-v1 linux-drm-syncobj-v1 color-management-v1 xdg-activation-v1 xdg-output-unstable-v1
+protocol_names := ext-background-effect-v1 gaybar-live-glass-v2 wlr-layer-shell-unstable-v1 fractional-scale-v1 viewporter xdg-shell presentation-time cursor-shape-v1 tablet-unstable-v2 text-input-unstable-v3 linux-dmabuf-v1 linux-drm-syncobj-v1 color-management-v1 xdg-activation-v1 xdg-output-unstable-v1
 protocol_clients := $(addprefix $(protocol_dir)/,$(addsuffix -client.h,$(protocol_names)))
 protocol_servers := $(addprefix $(protocol_dir)/,$(addsuffix -server.h,$(protocol_names)))
 protocol_sources := $(addprefix $(protocol_dir)/,$(addsuffix .c,$(protocol_names)))

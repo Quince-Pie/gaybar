@@ -73,8 +73,9 @@ struct gb_surface_face {
     struct gb_glass_feedback feedback;
     gb_raster_scale backing, ui_scale;
     uint32_t width, height;
-    bool layout, interactive, cached_sdf; /* Cache phase is resolved locally by the worker. */
-    size_t budget;                        /* Worker-side transient allowance. */
+    bool layout, interactive, delegated,
+        cached_sdf;           /* Cache phase is resolved locally by the worker. */
+    size_t budget;            /* Worker-side transient allowance. */
     struct gb_bytes elements; /* Admitted, immutable static group from the scene image. */
     struct gb_surface_backdrop backdrop; /* Worker-side bound output wallpaper backdrop. */
     struct wm_backdrop_crop crop;        /* Packed frame-local source, zero for a full snapshot. */

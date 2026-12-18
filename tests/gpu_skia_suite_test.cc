@@ -1814,6 +1814,11 @@ static void test_gpu_graphite_liquid_glass(int drm_fd, dev_t rdev)
     face.feedback = {};
     replay();
     CHECK(!std::memcmp(rest.data(), full_px, row_bytes));
+    check_delegated_popup(face, owner, full_px, full_h.w, full_h.h,
+                          [&](gb_glass_feedback feedback) {
+                              face.feedback = feedback;
+                              replay();
+                          });
 
     gb_gpu_live_set_time(full_h.gpu, 0);
     gb_gpu_live_set_time(part_h.gpu, 0);
@@ -1933,6 +1938,7 @@ int main(int argc, char **argv)
         int fd = open(argv[3], O_RDWR | O_CLOEXEC);
         struct stat st{};
         CHECK(fd >= 0 && !fstat(fd, &st) && drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER);
+        suite_gpu_wave1::test_gpu_graphite_liquid_glass(fd, st.st_rdev);
         suite_gpu_wave1::graphite_glass_fixtures(fd, st.st_rdev, argv[2]);
         close(fd);
         gb_renderer_purge_caches();

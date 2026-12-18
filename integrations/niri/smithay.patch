@@ -1,0 +1,100 @@
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -500,4 +500,9 @@
+
+         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
++        // A visible framebuffer effect can pull pixels from behind an
++        // opaque element above it. Preserve the original indexed regions
++        // for draw, but cut each sampling footprint out of the visibility
++        // calculation for elements below it. Reuse idle damage scratch.
++        let mut separate_visibility = false;
+         let mut render_element_z_index = 0;
+         for element in elements.iter() {
+@@ -517,5 +522,6 @@
+             element_visible_area_workhouse = Rectangle::subtract_rects_many_in_place(
+                 element_visible_area_workhouse,
+-                self.opaque_regions.iter().copied(),
++                (if separate_visibility { &element_damage } else { &self.opaque_regions })
++                    .iter().copied(),
+             );
+             let element_visible_area = element_visible_area_workhouse
+@@ -582,4 +588,17 @@
+             }
+
++            if element_is_framebuffer_effect {
++                if !separate_visibility && self.opaque_regions.iter().any(|r| r.overlaps(element_output_geometry)) {
++                    element_damage.clear();
++                    element_damage.extend_from_slice(&self.opaque_regions);
++                    separate_visibility = true;
++                }
++                if separate_visibility {
++                    element_damage = Rectangle::subtract_rects_many_in_place(
++                        element_damage,
++                        [element_output_geometry],
++                    );
++                }
++            }
+             let element_opaque_regions_start_index = self.opaque_regions.len();
+             let element_opaque_regions = element
+@@ -592,4 +611,7 @@
+                 .filter_map(|geo| geo.intersection(output_geo));
+             self.opaque_regions.extend(element_opaque_regions);
++            if separate_visibility {
++                element_damage.extend_from_slice(&self.opaque_regions[element_opaque_regions_start_index..]);
++            }
+             let element_opaque_regions_end_index = self.opaque_regions.len();
+             self.opaque_regions_index
+@@ -687,8 +709,10 @@
+         }
+
+-        // for backdrop elements check if anything below them changed and add full-damage, if it did.
++        // Propagate dependencies back to front. A change outside an
++        // upper effect can affect it through a lower effect's output.
+         for (z_index, element) in render_elements
+             .iter()
+             .enumerate()
++            .rev()
+             .filter(|(_, e)| e.is_framebuffer_effect())
+         {
+@@ -698,9 +722,7 @@
+                 self.element_damage_index[z_index]
+             };
+-            let opaque_regions_index = if force_effect_redraw {
+-                self.opaque_regions.len()
+-            } else {
+-                self.opaque_regions_index[z_index].start
+-            };
++            // Even on a forced capture, only regions *above* this
++            // effect hide its inputs. Preserve opaque coverage below it.
++            let opaque_regions_index = self.opaque_regions_index[z_index].start;
+             let element_geometry = element.geometry(output_scale);
+             // SAFETY: render_elements only contains elements overlapping with the output geometry
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1887,4 +1887,12 @@
+             }
+
++            // Match OutputDamageTracker's visibility test. An opaque
++            // foreground cannot hide the source of a lower effect.
++            if element.is_framebuffer_effect() {
++                opaque_regions = Rectangle::subtract_rects_many_in_place(
++                    opaque_regions,
++                    [element_output_geometry],
++                );
++            }
+             let element_opaque_regions = element.opaque_regions(output_scale);
+             element_opaque_regions_workhouse.clear();
+@@ -2831,5 +2839,12 @@
+             return Err(None);
+         };
+-        if element.is_framebuffer_effect() {
++        // A KMS underlay would punch a transparent hole in the very
++        // framebuffer the effect must read. Keep only overlapping sources
++        // on the primary plane. Independent overlays remain eligible.
++        if element.is_framebuffer_effect()
++            || primary_plane_elements.iter().any(|above| {
++                above.is_framebuffer_effect() && above.geometry(scale).overlaps(element_geometry)
++            })
++        {
+             return Err(None);
+         }

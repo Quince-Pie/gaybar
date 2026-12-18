@@ -804,14 +804,16 @@ static void sc_glass(void)
     struct gb_bytes source = GB_BYTES_LITERAL(
         "schema 1\nview main layout=row { text Glass }\n"
         "output view=main { glass style=clear appearance=dark active=#false "
-        "radius=3.5 backdrop=wallpaper spacing=32 tint_amount=0.375 interactive=#true { "
+        "radius=3.5 backdrop=wallpaper popup_backdrop=live spacing=32 tint_amount=0.375 "
+        "interactive=#true { "
         "elements { - -1.5 2 10 8; - 0 0 0 1; - 12 2 10 8 } } }\n"
         "output { match name=comp; glass style=regular appearance=light "
-        "backdrop=compositor elements=view spacing=24 tint_amount=1 }\n"
+        "backdrop=compositor popup_backdrop=compositor elements=view spacing=24 tint_amount=1 }\n"
         "output { match name=default_style; glass backdrop=wallpaper }\n"
         "output { match name=auto_bar; glass style=regular tint_amount=0 }\n"
         "output { match name=controls; glass appearance=dark interactive=view radius=0 }\n"
-        "output { match name=both; glass interactive=view elements=view spacing=19 }\n"
+        "output { match name=both; glass interactive=view elements=view popup_backdrop=auto "
+        "spacing=19 }\n"
         "output { match name=off; glass none }\n");
     struct gb_schema_error error;
     int fd = -1;
@@ -824,6 +826,7 @@ static void sc_glass(void)
     CHECK(!gb_declarations_resolve(d, GB_BYTES_LITERAL("main"), &id, &workspace, 1 << 20, &e));
     CHECK(e.glass.kind == GB_MATERIAL_CLEAR_DARK_INACTIVE && e.glass.radius == 3.5f &&
           e.glass.tint_amount == 0.375f && e.glass_interactive &&
+          e.popup_backdrop == GB_POPUP_BACKDROP_LIVE &&
           e.glass_backdrop == GB_GLASS_BACKDROP_WALLPAPER);
     CHECK(e.glass_elements.length == 80 && !memcmp(e.glass_elements.data, "GGE1", 4) &&
           gb_get_u32(e.glass_elements.data + 4) == 2 && gb_material_group_valid(e.glass_elements) &&
@@ -835,6 +838,7 @@ static void sc_glass(void)
     CHECK(!gb_declarations_resolve(d, GB_BYTES_LITERAL("main"), &id, &workspace, 1 << 20, &e) &&
           e.glass.kind == GB_MATERIAL_REGULAR_LIGHT && e.glass.radius == -1.0f &&
           e.glass.tint_amount == 1.f && !e.glass_interactive &&
+          e.popup_backdrop == GB_POPUP_BACKDROP_COMPOSITOR &&
           e.glass_backdrop == GB_GLASS_BACKDROP_COMPOSITOR && e.glass_elements.length == 16 &&
           !memcmp(e.glass_elements.data, "GBV1", 4) && gb_get_u32(e.glass_elements.data + 4) == 0 &&
           gb_material_group_valid(e.glass_elements) &&
@@ -849,7 +853,8 @@ static void sc_glass(void)
     id.name = GB_BYTES_LITERAL("auto_bar");
     CHECK(!gb_declarations_resolve(d, GB_BYTES_LITERAL("main"), &id, &workspace, 1 << 20, &e) &&
           e.glass.kind == GB_MATERIAL_REGULAR_LIGHT && e.glass_backdrop == GB_GLASS_BACKDROP_AUTO &&
-          e.glass.tint_amount == 0.f && !e.glass_interactive && !e.glass_elements.length);
+          e.glass.tint_amount == 0.f && !e.glass_interactive &&
+          e.popup_backdrop == GB_POPUP_BACKDROP_AUTO && !e.glass_elements.length);
 
     id.name = GB_BYTES_LITERAL("controls");
     CHECK(!gb_declarations_resolve(d, GB_BYTES_LITERAL("main"), &id, &workspace, 1 << 20, &e) &&
@@ -864,7 +869,8 @@ static void sc_glass(void)
     id.name = GB_BYTES_LITERAL("off");
     CHECK(!gb_declarations_resolve(d, GB_BYTES_LITERAL("main"), &id, &workspace, 1 << 20, &e) &&
           e.glass.kind == GB_MATERIAL_NONE && e.glass_backdrop == GB_GLASS_BACKDROP_AUTO &&
-          e.glass.tint_amount == 0.f && !e.glass_interactive && !e.glass_elements.length);
+          e.glass.tint_amount == 0.f && !e.glass_interactive &&
+          e.popup_backdrop == GB_POPUP_BACKDROP_AUTO && !e.glass_elements.length);
     gb_output_effective_destroy(&e);
     gb_glob_workspace_destroy(&workspace);
     gb_declarations_destroy(&d);
@@ -881,6 +887,9 @@ static void sc_invalid(void)
         "schema 1\nview a layout=row { text ok }\noutput view=a { glass tint_amount=1.01 }\n",
         "schema 1\nview a layout=row { text ok }\noutput view=a { glass tint_amount=#nan }\n",
         "schema 1\nview a layout=row { text ok }\noutput view=a { glass tint_amount=light }\n",
+        "schema 1\nview a layout=row { text ok }\noutput view=a { glass popup_backdrop=blur }\n",
+        "schema 1\nview a layout=row { text ok }\noutput view=a { glass style=none "
+        "popup_backdrop=live }\n",
         "schema 1\nview a layout=row { text ok }\noutput view=a { glass interactive=1 }\n",
         "schema 1\nview a layout=row { text ok }\noutput view=a { glass interactive=unknown }\n",
         "schema 1\nview a layout=row { text ok }\noutput view=a { glass interactive=view spacing=8 "
@@ -2645,7 +2654,7 @@ static void test_configuration_prepared(void)
 
     uint8_t *file = malloc((size_t)st.st_size), *again = malloc((size_t)st.st_size);
     CHECK(file && again && pread(fd, file, (size_t)st.st_size, 0) == st.st_size && close(fd) == 0);
-    CHECK(gb_get_u32(file + 4) == 35);
+    CHECK(gb_get_u32(file + 4) == 36);
     CHECK(gb_declarations_prepare_file(&fd, bytes, 1 << 26, &error) == 0 &&
           pread(fd, again, (size_t)st.st_size, 0) == st.st_size &&
           !memcmp(file, again, (size_t)st.st_size) && close(fd) == 0);

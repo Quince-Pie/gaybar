@@ -90,6 +90,15 @@ int wm_panel_plan_build(struct wm_panel_plan *out, uint32_t target_w, uint32_t t
                         const struct wm_panel_elem *elems, size_t count, double default_radius,
                         double spacing, size_t budget);
 
+/* Admission for a compositor handling independent client submissions.
+ * pair_budget counts candidate rectangle tests in the sweep. */
+size_t wm_panel_plan_peak_bytes(size_t count);
+int wm_panel_plan_build_limited(struct wm_panel_plan *out, uint32_t target_w, uint32_t target_h,
+                                uint32_t kind, double backing_scale, float tint_amount,
+                                const struct wm_panel_elem *elems, size_t count,
+                                double default_radius, double spacing, size_t budget,
+                                uint64_t pair_budget);
+
 void wm_panel_plan_free(struct wm_panel_plan *plan);
 
 /* Hit testing uses the same continuous corners as the painted surface.
@@ -143,6 +152,20 @@ int wm_panel_capture_prepare(struct wm_panel_capture *out, const struct wm_panel
                              bool interactive, uint32_t wall_w, uint32_t wall_h,
                              double wall_origin_x, double wall_origin_y, double wall_scale_x,
                              double wall_scale_y);
+
+/* Shared by the software builder and the compositor GPU passes. The
+ * source crop uses lower-left output coordinates. Mip offsets are relative
+ * to the atlas, and base_off maps the padded base back into the crop. */
+struct wm_panel_grid {
+    uint32_t w[WM_PANEL_MAX_MIP_LEVELS], h[WM_PANEL_MAX_MIP_LEVELS];
+    uint32_t x[WM_PANEL_MAX_MIP_LEVELS], y[WM_PANEL_MAX_MIP_LEVELS];
+    uint32_t levels, atlas_w, atlas_h;
+    int32_t base_off[2];
+    float source_scale, uv_scale[2], uv_bias[2];
+    bool no_base, clamp_edges, half_float;
+};
+
+int wm_panel_grid_prepare(struct wm_panel_grid *out, const struct wm_panel_capture *capture);
 
 /* Map the reduced taps and the full-resolution rim back to source texels. */
 struct wm_backdrop_rect wm_panel_capture_region(const struct wm_panel_capture *capture);

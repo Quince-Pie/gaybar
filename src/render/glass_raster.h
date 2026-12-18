@@ -195,6 +195,14 @@ struct glass_raster {
         }
     } sdf_glass{};
     float4 u_opt[14], u_p[14], u_elem_box[8], u_elem_shape[8], u_mip_rects[16];
+    float4 sample_field(float2 pos) const
+    {
+        return sdf_glass.eval(pos);
+    }
+    float4 sample_original(float2 pos) const
+    {
+        return original.eval(pos);
+    }
     float4 sample_mip_level(float2 uv, int lv) const
     {
         float4 r = u_mip_rects[lv];

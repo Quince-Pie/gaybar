@@ -14,6 +14,7 @@
 #include "cursor-shape-v1-server.h"
 #include "ext-background-effect-v1-server.h"
 #include "fractional-scale-v1-server.h"
+#include "gaybar-live-glass-v2-server.h"
 #include "gpu/protocol.h"
 #include "helpers/keyboard_layout.h"
 #include "image/pixels.h"
@@ -2018,6 +2019,7 @@ struct srv_surface {
     struct srv_region committed_blur, pending_blur;
     bool has_committed_region, has_pending_region, has_committed_opaque, has_pending_opaque;
     bool has_committed_blur, has_pending_blur, bg_effect_destroy_pending;
+    uint32_t pending_lenses, committed_lenses, live_updates, live_hover, live_flags;
     bool configured_sent, is_popup;
 };
 struct srv_state {
@@ -2032,6 +2034,7 @@ struct srv_state {
     int offer_receive_fd;
     char offer_receive_mime[64];
     struct srv_surface surfaces[8];
+    uint32_t live_adds;
     uint32_t surface_count;
     int32_t subpixel, transform;
     uint32_t configure_w, configure_h;
@@ -2168,6 +2171,7 @@ static void srv_surf_commit(struct wl_client *c, struct wl_resource *r)
         s->committed_blur = s->pending_blur;
         s->has_committed_blur = s->has_pending_blur;
     }
+    s->committed_lenses = s->pending_lenses;
     s->committed_kb_mode = s->pending_kb_mode;
     ++s->commits;
     if (!s->configured_sent) {
@@ -2937,6 +2941,61 @@ static void bind_bge_mgr(struct wl_client *c, void *d, uint32_t v, uint32_t id)
     wl_resource_set_implementation(r, &srv_bge_mgr_impl, nullptr, nullptr);
     ext_background_effect_manager_v1_send_capabilities(
         r, EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR);
+}
+
+static void live_add(struct wl_client *c, struct wl_resource *r, wl_fixed_t x, wl_fixed_t y,
+                     wl_fixed_t w, wl_fixed_t h, wl_fixed_t radius)
+{
+    (void)c;
+    (void)r;
+    CHECK(x == 320 && y == -128 && w == 25600 && h == 10240 && radius == 2560);
+    ++W.live_adds;
+}
+
+static void live_apply(struct wl_client *c, struct wl_resource *r, struct wl_resource *surface,
+                       uint32_t kind, uint32_t tint, wl_fixed_t spacing, uint32_t hover,
+                       uint32_t press, uint32_t flags, wl_fixed_t x, wl_fixed_t y, int32_t lift,
+                       uint32_t glow, uint32_t spread)
+{
+    (void)c;
+    (void)r;
+    struct srv_surface *s = wl_resource_get_user_data(surface);
+    CHECK(s == &W.surfaces[1] && s->is_popup && kind == GB_MATERIAL_REGULAR_DARK && tint == 26214 &&
+          spacing == 2048 && !press && !x && !y && !lift && !glow && !spread);
+    ++s->live_updates;
+    s->pending_lenses = 1;
+    s->live_hover = hover;
+    s->live_flags = flags;
+}
+
+static void live_clear(struct wl_client *c, struct wl_resource *r, struct wl_resource *surface)
+{
+    (void)c;
+    (void)r;
+    struct srv_surface *s = wl_resource_get_user_data(surface);
+    ++s->live_updates;
+    s->pending_lenses = 0;
+}
+
+static void live_create(struct wl_client *c, struct wl_resource *r, uint32_t id)
+{
+    (void)r;
+    static const struct gaybar_live_glass_group_v2_interface impl = {
+        .destroy = srv_destroy_res, .add = live_add, .apply = live_apply};
+    struct wl_resource *g = wl_resource_create(c, &gaybar_live_glass_group_v2_interface, 1, id);
+    CHECK(g);
+    wl_resource_set_implementation(g, &impl, nullptr, nullptr);
+}
+
+static void bind_live_manager(struct wl_client *c, void *d, uint32_t v, uint32_t id)
+{
+    (void)d;
+    static const struct gaybar_live_glass_manager_v2_interface impl = {
+        .destroy = srv_destroy_res, .create_group = live_create, .clear = live_clear};
+    struct wl_resource *r =
+        wl_resource_create(c, &gaybar_live_glass_manager_v2_interface, (int)v, id);
+    CHECK(r);
+    wl_resource_set_implementation(r, &impl, nullptr, nullptr);
 }
 
 struct client_harness {
@@ -5489,6 +5548,88 @@ static void test_wave8_ui_scale_hidpi_surface_popup_and_input(void)
 }
 
 /* ---- 9. Exact sp120 dual Wayland regions, single-step ui_scale, autohide & sp120 popups ---- */
+static void popup_glass_commits(struct client_harness *client, struct gb_surface *popup,
+                                struct gb_surface_buffer *buffer)
+{
+    struct srv_surface *s = &W.surfaces[1];
+    CHECK(gb_shell_require(client->shell, GB_SHELL_LIVE_GLASS) == -ENOTSUP);
+    struct wl_global *global = wl_global_create(W.display, &gaybar_live_glass_manager_v2_interface,
+                                                1, nullptr, bind_live_manager);
+    CHECK(global);
+    uint64_t end = test_deadline();
+    while (gb_shell_require(client->shell, GB_SHELL_LIVE_GLASS)) {
+        CHECK(test_now() < end);
+        harness_pump(client, 1'000'000);
+    }
+
+    uint8_t group[56] = "GGE2", empty[16] = "GGE1";
+    gb_put_u32(group + 4, 1);
+    double data[] = {8, 1.25, -0.5, 100, 40, 10};
+    memcpy(group + 8, data, sizeof(data));
+    struct gb_panel_material material = {GB_MATERIAL_REGULAR_DARK, 15.f, 0.4f};
+    struct gb_glass_feedback feedback = {};
+    struct gb_frame frame;
+    uint32_t expected = 0;
+    for (unsigned i = 0; i != 7; ++i) {
+        bool clear = i == 4 || i == 5;
+        bool hover = i == 3;
+        struct gb_bytes panes = clear ? (struct gb_bytes){empty, sizeof(empty)}
+                                      : (struct gb_bytes){group, sizeof(group)};
+        struct gb_surface_status st;
+        CHECK(!gb_surface_get_status(popup, &st));
+        uint64_t releases = st.releases;
+        CHECK(!gb_surface_invalidate(popup, st.geometry.content + 1));
+        CHECK(!gb_surface_begin_frame(popup, buffer, &frame));
+        struct gb_frame stale = frame;
+        ++stale.ticket;
+        CHECK(gb_surface_stage_glass(popup, &stale, 1, material, 15, panes, 0, 0, &feedback,
+                                     false) == -ESTALE);
+        CHECK(!gb_surface_stage_glass(popup, &frame, clear ? 2 : 1, material, 15, panes, hover, 0,
+                                      &feedback, hover));
+        harness_pump(client, 1'000'000);
+        CHECK(s->live_updates == expected && s->committed_lenses == (i > 1 && i <= 4));
+        if (i == 0) {
+            CHECK(gb_surface_finish_frame(popup, &frame, buffer, -ECANCELED) == -ECANCELED);
+            continue;
+        }
+        CHECK(!gb_surface_finish_frame(popup, &frame, buffer, 0));
+        do {
+            CHECK(test_now() < end);
+            harness_pump(client, 1'000'000);
+            CHECK(!gb_surface_get_status(popup, &st));
+        } while (st.frame_pending || st.releases == releases);
+        /* First successful apply, changed lighting, and marker removal.
+         * Repaint alone never rebuilds the group or reapplies its state. */
+        expected += i == 1 || i == 3 || i == 4 || i == 6;
+        CHECK(W.live_adds == 1 + (i == 6) && s->live_updates == expected &&
+              s->committed_lenses == !clear);
+        if (!clear)
+            CHECK(s->live_hover == hover && s->live_flags == (hover ? 2u : 0u));
+        CHECK(!s->has_committed_blur);
+    }
+    struct gb_surface_status st;
+    CHECK(!gb_surface_get_status(popup, &st));
+    CHECK(!gb_surface_invalidate(popup, st.geometry.content + 1));
+    CHECK(!gb_surface_begin_frame(popup, buffer, &frame));
+    struct gb_bytes panes = {group, sizeof(group)};
+    CHECK(!gb_surface_stage_glass(popup, &frame, 1, material, 15, panes, 0, 0, &feedback, false));
+    uint32_t commits = s->commits;
+    wl_global_destroy(global);
+    while (!gb_shell_require(client->shell, GB_SHELL_LIVE_GLASS)) {
+        CHECK(test_now() < end);
+        harness_pump(client, 1'000'000);
+    }
+    CHECK(gb_shell_require(client->shell, GB_SHELL_LIVE_GLASS) == -ENOTSUP);
+    CHECK(gb_surface_finish_frame(popup, &frame, buffer, 0) == -ENOTSUP);
+    CHECK(!gb_surface_get_status(popup, &st) && !st.rendering && !st.frame_pending);
+    CHECK(s->commits == commits && s->live_updates == expected && s->committed_lenses);
+    CHECK(!gb_surface_repaint(popup));
+    CHECK(!gb_surface_begin_frame(popup, buffer, &frame));
+    CHECK(gb_surface_stage_glass(popup, &frame, 1, material, 15, panes, 0, 0, &feedback, false) ==
+          -ENOTSUP);
+    CHECK(gb_surface_finish_frame(popup, &frame, buffer, -ENOTSUP) == -ENOTSUP);
+}
+
 static void test_wave9_sp120_regions_opaque_and_atomic_commit(void)
 {
     /* Pass 1: Single-step sp120 outward input vs inward opaque across ui_scale
@@ -5804,6 +5945,7 @@ static void test_wave9_sp120_regions_opaque_and_atomic_commit(void)
                                      .preferred_width = 120,
                                      .preferred_height = 64,
                                      .accepts_input = true,
+                                     .native_face = true,
                                      .namespace = "gaybar-popup-sp120"};
     struct gb_surface *psurf = nullptr;
     CHECK(gb_surface_popup_create(&psurf, h.shell, surf, ticket, &pcfg, ppol, r1) == 0);
@@ -5820,6 +5962,8 @@ static void test_wave9_sp120_regions_opaque_and_atomic_commit(void)
           W.surfaces[1].committed_opaque.rects[0].y == 2 &&
           W.surfaces[1].committed_opaque.rects[0].width == 121 &&
           W.surfaces[1].committed_opaque.rects[0].height == 63);
+
+    popup_glass_commits(&h, psurf, pbuf);
 
     /* Reposition & resize popup via exact sp120 anchor! */
     struct gb_sp120_rect r2 = {2400, 140, 6040, 1940}; /* [20..50.333] * 1.25 = [25..63] */
@@ -6790,6 +6934,8 @@ static void test_glass_feedback(void)
     gb_put_u32(frame + 96, 1u | 1u << 12);
     CHECK(gb_render_frame_target(frame, &readback) == -EINVAL);
     struct gb_text_geometry mixed = written;
+    mixed.face.delegated = true;
+    CHECK(gb_render_gpu_frame(frame, &mixed, 1, 10) == -EINVAL);
     mixed.face.layout = true;
     mixed.face.ui_scale = 132;
     mixed.face.width = 176;
@@ -6799,11 +6945,23 @@ static void test_glass_feedback(void)
     mixed.scale = 198;
     CHECK(!gb_render_gpu_frame(frame, &mixed, 1, 10));
     CHECK(!gb_render_frame_target(frame, &readback) && readback.scale == 198 &&
-          readback.face.ui_scale == 132 && readback.face.backing == 180);
+          readback.face.ui_scale == 132 && readback.face.backing == 180 && readback.face.delegated);
     struct gb_material_box control = {.radius = -1, .rect = {0, 0, 3600, 2400}};
     rect = gb_material_source_rect(&readback.face, &control, 0,
                                    gb_scale_factor(readback.face.ui_scale));
     CHECK(fabs(rect.width * 1.5 - 50.) < 1.e-10);
+    /* A foreground-only frame must never also request wallpaper pixels. */
+    gb_put_u32(frame + 92, GB_RENDER_FRAME_CROP);
+    CHECK(gb_render_frame_target(frame, &readback) == -EINVAL);
+    mixed.face.backdrop.revision = 1;
+    CHECK(gb_render_gpu_frame(frame, &mixed, 1, 10) == -EINVAL);
+    mixed.face.backdrop.revision = 0;
+    mixed.stride = mixed.pixel_width * 4;
+    CHECK(!gb_render_scene_frame(frame, &mixed, 1));
+    CHECK(!gb_render_frame_target(frame, &readback) && readback.face.delegated);
+    gb_put_u32(frame + 92, GB_RENDER_FRAME_CROP | GB_RENDER_FRAME_CROP_DMA);
+    CHECK(gb_render_frame_target(frame, &readback) == -EINVAL);
+    mixed.stride = 0;
     mixed.face.ui_scale = 133;
     CHECK(gb_render_gpu_frame(frame, &mixed, 1, 10) == -EINVAL);
     gb_put_u64(frame + 40, 0);

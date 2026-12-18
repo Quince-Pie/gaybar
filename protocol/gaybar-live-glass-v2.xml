@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="gaybar_live_glass_v2">
+  <interface name="gaybar_live_glass_manager_v2" version="1">
+    <description summary="request a compositor-rendered optical background">
+      This private extension applies to xdg_popup surfaces rooted at a
+      layer-shell surface. All other surface roles ignore it. The compositor
+      draws a material from the visible scene below that popup on the current
+      render target, clipped to the popup. The popup buffer contains only its
+      foreground. No image or readback handle is returned to the client.
+
+      This global advertises the SDR material profile. The server must
+      support encoded sRGB composition and half-float intermediates.
+      The server must withhold a delegated popup if its material cannot
+      be rendered. Persistent failure dismisses that popup. No request
+      changes a surface role or grants access to another client’s data.
+
+      Apply and clear replace double-buffered wl_surface state. Only the last
+      request before wl_surface.commit takes effect. A committed state survives
+      destruction of both protocol objects and is discarded with the surface.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="create_group">
+      <description summary="create a reusable ordered collection of lenses"/>
+      <arg name="id" type="new_id" interface="gaybar_live_glass_group_v2"/>
+    </request>
+    <request name="clear">
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="gaybar_live_glass_group_v2" version="1">
+    <description summary="popup lenses in surface-local logical coordinates">
+      The first apply seals the group. Reapply it to change lighting without
+      resending geometry. A new group can be built while the old frame is
+      still being displayed. An empty group is equivalent to clear.
+    </description>
+    <enum name="error">
+      <entry name="sealed" value="0" summary="attempt to modify a sealed group"/>
+      <entry name="invalid" value="1" summary="invalid lens or material parameters"/>
+    </enum>
+    <enum name="material">
+      <entry name="regular_light" value="1"/>
+      <entry name="regular_dark" value="2"/>
+      <entry name="clear_light" value="3"/>
+      <entry name="clear_dark" value="4"/>
+      <entry name="regular_light_inactive" value="5"/>
+      <entry name="regular_dark_inactive" value="6"/>
+      <entry name="clear_light_inactive" value="7"/>
+      <entry name="clear_dark_inactive" value="8"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="add">
+      <description summary="append one rounded lens">
+        Width and height are nonnegative. A zero-sized lens still has an
+        ordinal. Use -1 for a capsule or a nonnegative radius in points.
+      </description>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+    </request>
+    <request name="apply">
+      <description summary="set the pending popup material and control feedback">
+        Hover and press are one-based lens ordinals, or zero for no target.
+        A released lens may have nonzero lift and glow while it settles.
+        The normalized light and motion fields use 16 fractional bits.
+        The settled phase selects the stable edge response, independently
+        of how a compositor stores or computes the distance field. The
+        derivative grid is aligned to the buffer attached at commit.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="kind" type="uint" enum="material"/>
+      <arg name="tint" type="uint" summary="0 through 65536"/>
+      <arg name="spacing" type="fixed" summary="nonnegative merge distance"/>
+      <arg name="hover" type="uint"/>
+      <arg name="press" type="uint"/>
+      <arg name="flags" type="uint" summary="bit 0 held, bit 1 settled optical sampling, all others zero"/>
+      <arg name="press_x" type="fixed"/>
+      <arg name="press_y" type="fixed"/>
+      <arg name="lift" type="int" summary="-16384 through 98304"/>
+      <arg name="glow" type="uint" summary="0 through 65536"/>
+      <arg name="spread" type="uint" summary="0 through 262144"/>
+    </request>
+  </interface>
+</protocol>

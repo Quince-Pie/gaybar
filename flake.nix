@@ -40,6 +40,10 @@
 
           wallpaper-shaders = pkgs.callPackage ./nix/wallpaper-shaders.nix { };
 
+          niri-glass = pkgs.callPackage ./nix/niri-glass.nix { };
+          glass-tools = pkgs.callPackage ./nix/glass-tools.nix { };
+          glass-parity = pkgs.callPackage ./nix/glass-parity.nix { inherit wallpaper-shaders; };
+
           packages = lib.mapAttrs (
             _: toolchain:
             pkgs.callPackage ./nix/package.nix {
@@ -95,6 +99,16 @@
                   "src/module/**/*.rs"
                 ];
               };
+              formatter.rustfmt-niri = {
+                command = "rustfmt";
+                options = [
+                  "--edition"
+                  "2021"
+                  "--config"
+                  "skip_children=true"
+                ];
+                includes = [ "integrations/niri/*.rs" ];
+              };
               formatter.clang-format = {
                 command = "clang-format";
                 options = [ "-i" ];
@@ -118,6 +132,7 @@
               ./.clang-format
               ./flake.nix
               ./nix
+              (lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "rs") ./integrations/niri)
               (lib.fileset.fileFilter (
                 file: file.hasExt "c" || file.hasExt "cc" || file.hasExt "h" || file.hasExt "rs"
               ) ./src)
@@ -133,8 +148,11 @@
             skia = pkgs.callPackage ./nix/skia.nix { };
             media-codec = pkgs.callPackage ./nix/media-codec.nix { };
             inherit wallpaper-shaders;
-            glass-tools = pkgs.callPackage ./nix/glass-tools.nix { };
-            glass-parity = pkgs.callPackage ./nix/glass-parity.nix { inherit wallpaper-shaders; };
+            inherit niri-glass glass-tools glass-parity;
+            glass-live-check = pkgs.callPackage ./nix/glass-live-check.nix {
+              inherit niri-glass glass-tools glass-parity;
+              gaybar = packages.gcc-mold;
+            };
             text-bench = pkgs.callPackage ./nix/text-bench.nix { };
             glass-shaders = pkgs.callPackage ./nix/glass-shaders.nix { };
             gpu-service = pkgs.callPackage ./nix/gpu-service.nix { };
@@ -177,7 +195,7 @@
                 withChecks = true;
                 instrumentSkia = true;
               };
-              glass-plans = pkgs.callPackage ./nix/glass-tools.nix { };
+              glass-plans = glass-tools;
               gpu-sanitized = pkgs.callPackage ./nix/gpu-service.nix {
                 sanitize = true;
                 withChecks = true;

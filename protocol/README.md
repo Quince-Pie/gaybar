@@ -6,6 +6,7 @@ The Wayland XML files retain their upstream license headers. The checksum manife
   `sha256-VdYymvzYp6/R255AK20j4xTd+JbCZgNiRfgeRJD+UZY=`. This contains layer-shell
   v5, including explicit exclusive edges. The design's v4 baseline remains;
   explicit-edge configurations require the v5 capability, without emulation.
+- [gaybar-live-glass-v2](gaybar-live-glass-v2.xml) is the private opt-in protocol shared with the [niri integration](../integrations/niri/README.md).
 - The other Wayland interfaces come from wayland-protocols **1.49**, pinned by the Nixpkgs revision in `flake.lock`.
 - `status-notifier-watcher.xml` is the D-Bus introspection document embedded by Gaybar's watcher service. [Watcher service](../docs/tray-service.md)
 

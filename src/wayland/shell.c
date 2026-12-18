@@ -4,6 +4,7 @@
 #include "dmabuf.h"
 #include "ext-background-effect-v1-client.h"
 #include "fractional-scale-v1-client.h"
+#include "gaybar-live-glass-v2-client.h"
 #include "gpu/color_format.h"
 #include "gpu/protocol.h"
 #include "keyboard/composition.h"
@@ -59,6 +60,7 @@ enum kind {
     TABLET_MANAGER,
     DATA_DEVICE_MANAGER,
     BACKGROUND_EFFECT,
+    LIVE_GLASS,
     OUTPUT,
     SEAT,
     KINDS
@@ -85,12 +87,28 @@ static const struct {
     {"zwp_tablet_manager_v2", 1, 1, &zwp_tablet_manager_v2_interface},
     {"wl_data_device_manager", 3, 3, &wl_data_device_manager_interface},
     {"ext_background_effect_manager_v1", 1, 1, &ext_background_effect_manager_v1_interface},
+    {"gaybar_live_glass_manager_v2", 1, 1, &gaybar_live_glass_manager_v2_interface},
     {"wl_output", 4, 4, &wl_output_interface},
     {"wl_seat", 8, 11, &wl_seat_interface}};
 struct pointer_memory;
 struct pointer_seat;
 struct clipboard_manager;
+struct glass_parameters {
+    uint32_t kind, tint, hover, press, flags, glow, spread;
+    wl_fixed_t x, y, spacing;
+    int32_t lift;
+};
+static_assert(sizeof(struct glass_parameters) == 44);
+struct popup_glass {
+    struct gaybar_live_glass_group_v2 *group;
+    uint64_t geometry, revision, ticket;
+    double radius;
+    uint32_t manager, sent;
+    struct glass_parameters parameters;
+    bool applied;
+};
 struct popup_role {
+    struct popup_glass glass;
     struct xdg_surface *xdg;
     struct xdg_popup *role;
     struct gb_surface *parent, *sibling, **sibling_link;
@@ -485,7 +503,7 @@ gb_raster_scale gb_surface_ui_scale(const struct gb_surface *v)
 static uint32_t frame_commit_bytes(const struct gb_surface *v)
 {
     uint32_t fixed =
-        64u +
+        64u + (v->popup && v->popup->glass.ticket ? (v->popup->glass.group ? 56u : 12u) : 0u) +
         (v->blur.region && v->blur.complete        ? 20u
          : v->blur.effect && v->blur.clear_pending ? 8u
                                                    : 0u) +
@@ -913,7 +931,6 @@ static void activation_revoke(struct gb_shell *, uint64_t surface, const struct 
 static void popup_revoke_seat(struct pointer_seat *);
 static void configure(void *, struct zwlr_layer_surface_v1 *, uint32_t, uint32_t, uint32_t);
 static void autohide_surface_activity(struct gb_surface *v);
-static bool has_global(const struct gb_shell *s, uint32_t name);
 // clang-format off
 #include "pointer_private.h"
 #include "activation_private.h" /* The request pins the seat of a validated pointer frame. */
@@ -1297,6 +1314,9 @@ static void manager_destroy(enum kind kind, void *proxy, uint32_t version)
     case TABLET_MANAGER:
         zwp_tablet_manager_v2_destroy(proxy);
         break;
+    case LIVE_GLASS:
+        gaybar_live_glass_manager_v2_destroy(proxy);
+        break;
     case BACKGROUND_EFFECT:
         ext_background_effect_manager_v1_destroy(proxy);
         break;
@@ -1373,6 +1393,7 @@ static bool same_frame(const struct gb_frame *a, const struct gb_frame *b)
 }
 
 #include "background_effect_private.h"
+#include "live_glass_private.h"
 
 int gb_shell_progress(struct gb_shell *s, uint32_t budget)
 {
@@ -1676,7 +1697,7 @@ int gb_shell_require(struct gb_shell *s, uint32_t caps)
     if (caps & ~(GB_SHELL_SOFTWARE | GB_SHELL_POINTER | GB_SHELL_TEXT_INPUT | GB_SHELL_DMABUF |
                  GB_SHELL_SYNCOBJ | GB_SHELL_PRESENTATION | GB_SHELL_COLOR | GB_SHELL_ACTIVATION |
                  GB_SHELL_OUTPUT_LAYOUT | GB_SHELL_POPUP | GB_SHELL_TABLET | GB_SHELL_DATA_DEVICE |
-                 GB_SHELL_BACKGROUND_EFFECT))
+                 GB_SHELL_BACKGROUND_EFFECT | GB_SHELL_LIVE_GLASS))
         return -EINVAL;
     if ((caps & GB_SHELL_POINTER) && enumerated)
         for (uint32_t i = 0; i < s->count; ++i)
@@ -2652,6 +2673,8 @@ uint32_t gb_surface_subpixel(const struct gb_surface *v)
 static void apply_frame_geometry_prepared(struct gb_surface *v, const struct gb_frame *frame,
                                           struct prepared_regions *prep)
 {
+    if (v->popup)
+        apply_live_glass(v, frame);
     if (v->blur.effect && v->blur.clear_pending && v->blur.ticket == frame->ticket) {
         ext_background_effect_surface_v1_destroy(v->blur.effect);
         v->blur.effect = nullptr;
@@ -2704,6 +2727,8 @@ int gb_surface_finish_text_frame(struct gb_surface *v, const struct gb_frame *fr
         return -EDEADLK;
     if (!v->status.rendering || !same_frame(frame, &v->job))
         return -ESTALE;
+    if (!status && !live_glass_ready(v, frame))
+        status = -ENOTSUP;
     if (v->status.frames == UINT64_MAX)
         v->status.error = -EOVERFLOW;
     if (status || v->status.closed || v->status.error ||
@@ -2812,9 +2837,14 @@ static int close_proxies(struct gb_surface *v)
     if (v->popup_children)
         return -EBUSY;
     int result = credit(v->shell, (v->blur.region ? 8u : 0u) + (v->blur.effect ? 8u : 0u) +
+                                      (v->popup && v->popup->glass.group ? 8u : 0u) +
                                       (v->popup ? 40u : 32u) + (v->color ? 8u : 0u));
     if (result < 0)
         return result;
+    if (v->popup && v->popup->glass.group) {
+        gaybar_live_glass_group_v2_destroy(v->popup->glass.group);
+        v->popup->glass.group = nullptr;
+    }
     if (v->blur.region) {
         wl_region_destroy(v->blur.region);
         v->blur.region = nullptr;

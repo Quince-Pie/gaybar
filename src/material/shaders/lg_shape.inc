@@ -29,7 +29,9 @@ float3 panel_shape(float dx, float dy, float hw, float hh, float r,
         float len = sqrt(a*a + b*b);
         float hi = max(a,b);
         float t = hi > 0.0 ? min(a,b)/hi : 0.0;
-        float poly = (((3.15601 - t*0.926054)*t - 3.64122)*t + 1.26803)*t + 0.268531;
+        // The GLES host requests precise evaluation where available.
+        // Contracting this polynomial can change a half-distance tie.
+        /*@precise*/ float poly = (((3.15601 - t*0.926054)*t - 3.64122)*t + 1.26803)*t + 0.268531;
         float curve = (len + 1.0) - 1.0/(1.0 - t*t*min(1.0,len)*poly);
         float ca = max(0.0, a*1.528665 - 0.528665);
         float cb = max(0.0, b*1.528665 - 0.528665);

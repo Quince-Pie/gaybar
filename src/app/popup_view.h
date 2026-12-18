@@ -81,6 +81,13 @@ static int open_popup(void *ctx, struct gb_popup_launch *request, struct gb_popu
     /* The parent stays alive through final unlink. Its immutable style
      * sequence can be shared by the popup and every descendant. */
     v->effective = parent->effective;
+    /* Bind exactly one background provider for the lifetime of this popup.
+     * A parent may outlive a withdrawn global. Never switch an in-flight
+     * foreground between renderers when capabilities change. */
+    v->popup->live_glass =
+        v->effective.glass.kind && (v->effective.popup_backdrop == GB_POPUP_BACKDROP_LIVE ||
+                                    (v->effective.popup_backdrop == GB_POPUP_BACKDROP_AUTO &&
+                                     gb_shell_require(p->shell, GB_SHELL_LIVE_GLASS) == 0));
     if (v->effective.glass.kind && !gb_material_view(v->effective.glass_elements)) {
         /* The popup's root marker describes its own background. It
          * isn't an interaction target of the parent status bar. */

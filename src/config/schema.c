@@ -1380,9 +1380,9 @@ static int outputs(struct gb_declarations *d, uint32_t root)
         }
         id = member(d, source, "glass");
         if (id != GB_SCHEMA_NONE) {
-            static const char *const glass_fields[] = {"style",    "appearance",  "radius",
-                                                       "backdrop", "elements",    "spacing",
-                                                       "active",   "tint_amount", "interactive"};
+            static const char *const glass_fields[] = {
+                "style",   "appearance", "radius",      "backdrop",    "elements",
+                "spacing", "active",     "tint_amount", "interactive", "popup_backdrop"};
             static const char *const styles[] = {"none", "regular", "clear"};
             static const char *const appearances[] = {"light", "dark"};
             uint8_t kind = 1, dark = 0;
@@ -1435,6 +1435,16 @@ static int outputs(struct gb_declarations *d, uint32_t root)
                     if ((r = numeric(d, space, false, &spacing)) < 0)
                         return r;
                 }
+                uint32_t popup = member(d, id, "popup_backdrop");
+                if (popup != GB_SCHEMA_NONE) {
+                    static const char *const modes[] = {"auto", "compositor", "live"};
+                    uint8_t mode;
+                    if ((r = choice(d, popup, modes, 3, &mode)) < 0)
+                        return r;
+                    if (!kind)
+                        return problem(d, popup, -EINVAL, "popup_backdrop requires a glass style");
+                    o.popup_backdrop = mode;
+                }
                 uint32_t image = member(d, id, "backdrop");
                 if (image != GB_SCHEMA_NONE) {
                     static const char *const backdrops[] = {"auto", "wallpaper", "compositor"};
@@ -1474,6 +1484,7 @@ static int outputs(struct gb_declarations *d, uint32_t root)
                 o.glass_radius = 0;
                 o.glass_tint_amount = 0;
                 o.glass_interactive = false;
+                o.popup_backdrop = GB_POPUP_BACKDROP_AUTO;
             }
             o.present |= GB_OUTPUT_GLASS;
         }
@@ -2149,6 +2160,7 @@ int gb_declarations_resolve(const struct gb_declarations *d, struct gb_bytes bar
                 effective.glass = (struct gb_panel_material){rule->glass_kind, rule->glass_radius,
                                                              rule->glass_tint_amount};
                 effective.glass_interactive = rule->glass_interactive;
+                effective.popup_backdrop = rule->popup_backdrop;
                 effective.glass_backdrop = rule->glass_backdrop;
                 effective.glass_elements = (struct gb_bytes){};
                 if (rule->glass_elements) {

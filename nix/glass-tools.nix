@@ -36,6 +36,9 @@ stdenv.mkDerivation {
       ../tests/helpers/glass_frame.c
       ../tests/helpers/glass_pyramid.c
       ../tests/helpers/glass_click.c
+      ../tests/helpers/glass_window.c
+      ../protocol/xdg-shell.xml
+      ../protocol/viewporter.xml
       ../scripts/verify-glass.py
     ];
   };
@@ -69,6 +72,12 @@ stdenv.mkDerivation {
     wayland-scanner client-header "$xml" pointer-client.h
     wayland-scanner private-code "$xml" pointer-code.c
     $CC -O2 -std=c23 -D_GNU_SOURCE -I. tests/helpers/glass_click.c pointer-code.c -lwayland-client -o gaybar-glass-click
+    for stem in xdg-shell viewporter; do
+      wayland-scanner client-header "protocol/$stem.xml" "$stem-client.h"
+      wayland-scanner private-code "protocol/$stem.xml" "$stem-code.c"
+    done
+    $CC -O2 -std=c23 -D_GNU_SOURCE -I. tests/helpers/glass_window.c xdg-shell-code.c viewporter-code.c \
+      -lwayland-client -o gaybar-glass-window
     for helper in frame pyramid; do
       $CC -O2 -std=c23 -D_GNU_SOURCE -Itests/helpers -Isrc tests/helpers/glass_$helper.c \
         ./libgaybar-glass-test.so -Wl,-rpath,"$out/lib" -lvulkan -lm -o gaybar-glass-$helper

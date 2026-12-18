@@ -6,7 +6,8 @@ Start with `gaybar run examples/glass-group.kdl`. Move the pointer between the t
 |---|---|
 | [Glass group](../examples/glass-group.kdl) | Two controls share a liquid bridge. Each responds independently to the pointer. |
 | [Wallpaper glass](../examples/glass-owned.kdl) | A full-width bar refracts Gaybar's own wallpaper. |
-| [Live desktop glass](../examples/glass.kdl) | A translucent face sits over the compositor's blur region. |
+| [Live popup refraction](../examples/glass-live-popup.kdl) | With the [niri integration](../integrations/niri/README.md), click the CPU label and watch the window bend through the popup. |
+| [Compositor blur](../examples/glass.kdl) | A translucent face sits over the compositor's blur region. |
 
 ## Keep a full-width bar and light up individual controls
 
@@ -71,7 +72,8 @@ output view=main height=40 {
 | `radius` | `auto` | Half the shorter side of each element, or a nonnegative radius in logical units. |
 | `elements` | Whole bar | Use `view` to follow layout, or provide a list of rectangles. |
 | `spacing` | `0` | Positive spacing blends nearby elements into a continuous group. Requires `elements`. |
-| `backdrop` | `auto` | Choose which pixels the material can sample. |
+| `backdrop` | `auto` | Choose the bar's backdrop. |
+| `popup_backdrop` | `auto` | Negotiate live refraction at popup creation. Choose `live` to require the private v2 profile, or `compositor` to force the portable blur path. |
 
 The macOS 27 [appearance slider](https://developer.apple.com/videos/play/wwdc2026/102/) changes several inputs at once. For regular glass it changes the face color, the lightening or darkening fill and its blend with the refracted image. On dark panels whose shorter side exceeds 64 points, the lower half of the slider also adjusts the brightness limit. The capture can switch between half, quarter and eighth resolution as the blur and fill change. For active clear glass, the first half of the slider increases blur from zero to 0.75 points. The second half blends in a broader 8-point fill. A `wallpaper` transition has its own `tint_amount` and a separate optional accent color called `tint`. [Wallpaper settings](wallpaper.md).
 
@@ -94,11 +96,25 @@ glass style=regular appearance=light radius=16 spacing=40 interactive=#true {
 }
 ```
 
+## Refract live application windows through popups
+
+Run `nix run .#glass-live-check -- --demo` from a Wayland session. Click **CPU** in the nested bar. The terminal behind it continues to draw as the glass bends and tints its contents. Space in the terminal pauses the motion. Closing the nested window ends the demo.
+
+The [matched niri build](../integrations/niri/README.md) advertises the private SDR profile. Gaybar selects it automatically on supported sessions. To require live refraction, add `popup_backdrop=live` to the glass rule. For example, a bar with independently lit controls can use the following rule.
+
+```kdl
+glass style=regular appearance=dark radius=15 tint_amount=0.4 interactive=view popup_backdrop=live
+```
+
+The bar keeps its existing backdrop. A popup inherits style, appearance, activation and tint from its parent. Mark its own background with `style glass=rounded border_radius=10`. The popup's layout determines the lens bounds. Two popups over different application pixels or with different sizes can have visibly different colors even with the same tint. `interactive=view` keeps the full bar stationary and leaves the popup's background passive. Use `interactive=#true` for an interactive popup lens as well as an interactive bar.
+
+Niri composites lower windows, samples that scene and draws the lens before the popup's text, icons and controls. The client receives no backdrop pixels. Content changing beneath a stationary popup can therefore update its glass without a new Gaybar buffer. A missing extension rejects an explicit live request. Omit `popup_backdrop` or set `popup_backdrop=compositor` on stock compositors.
+
 ## What the Wayland surface can sample
 
-* **`backdrop=auto`** uses Gaybar's current wallpaper frame on a stationary docked bar with a positive exclusive zone. Floating or autohiding bars, popups and outputs without a promoted wallpaper use compositor blur.
-* **`backdrop=wallpaper`** opts a bar into output-aligned wallpaper refraction whenever Gaybar owns a wallpaper on that output. Floating bars may then show the wallpaper through other windows. Popups always use compositor blur.
-* **`backdrop=compositor`** always asks the compositor to blur the live background.
+* **`backdrop=auto`** uses Gaybar’s current wallpaper frame on a stationary docked bar with a positive exclusive zone. Floating or autohiding bars and outputs without a promoted wallpaper use compositor blur.
+* **`backdrop=wallpaper`** opts a bar into output-aligned wallpaper refraction whenever Gaybar owns a wallpaper on that output. Floating bars may then show the wallpaper through other windows.
+* **`backdrop=compositor`** asks the compositor to blur the live background of the bar.
 
 The [Wayland background-effect protocol](https://raw.githubusercontent.com/wayland-mirror/wayland-protocols/main/staging/ext-background-effect/ext-background-effect-v1.xml) lets Gaybar submit a surface-local region along with the pixels. The compositor chooses the filter and keeps the pixels behind the window private. Gaybar draws the rim, shadow and interactive response, and approximates the material color by matching its response over neutral gray. Pixel-dependent refraction and blur changes, including parts of the clear slider, need a readable backdrop. A compositor without blur support still shows the shaded translucent surface.
 
@@ -199,7 +215,7 @@ done
 
 ## Implementation notes
 
-[The material solver](../src/material/material.c) prepares a 224-byte optical packet. [The shared lens math](../src/material/shaders/lg_optics.inc) runs as native short-vector expressions on the CPU, as SkSL in Graphite and as Slang in the Vulkan wallpaper presenter. Distances for the bevel profile are rounded in point space. The M1 texture unit's six-bit mip blend is explicit. The copied backdrop stays in half precision for active glass until the first reduction. Inactive glass has an 8-bit copy. Clear glass with no blur can sample the original half-precision capture. For a blurred capture, five working rows per strip feed the 13-tap filter. Smaller levels fill the space beside the first reduction. The highlight and control layers use the original full-resolution texels at partially covered edges.
+[The material solver](../src/material/material.c) prepares a 224-byte optical packet. [The shared lens math](../src/material/shaders/lg_optics.inc) runs as native short-vector expressions on the CPU, as SkSL in Graphite, as GLSL in the optional niri renderer and as Slang in the Vulkan wallpaper presenter. Distances for the bevel profile are rounded in point space. The M1 texture unit's six-bit mip blend is explicit. The copied backdrop stays in half precision for active glass until the first reduction. Inactive glass has an 8-bit copy. Clear glass with no blur can sample the original half-precision capture. For a blurred capture, five working rows per strip feed the 13-tap filter. Smaller levels fill the space beside the first reduction. The highlight and control layers use the original full-resolution texels at partially covered edges.
 
 The geometry and interaction tests run in logical coordinates before the panel builder clips or reorders any elements. A layout frame transmits the UI and backing scales independently, so a half-pixel tie has the same result in the worker and the Wayland process. The [paint producer](../src/scene/paint.c) records the command range of each glass view in a separate 16-byte entry. The corresponding hit-image record stays at 32 bytes. During a lift the two renderers transform those draws under stationary ancestor clips. The Wayland input region stays fixed. Opaque region hints resume after the lift.
 

@@ -1,0 +1,51 @@
+/- kdl-version 2
+
+schema 1
+runtime renderer=auto
+theme font_size=15 foreground="#ffffff" background="#00000000"
+
+provider cpu module="bundle:modules/cpu.wasm" scope=global {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot { config path="/proc/stat" max_bytes="1MiB" }
+        schedule kind=timer { config minimum_period="100ms" }
+    }
+}
+
+view usage layout=column {
+    style glass=rounded border_radius=22 gap=5 justify=center { padding 20 24 }
+    text "Processor" { style font_size=17 font_weight=600 }
+    text {
+        source provider=cpu table=cpu row=0
+        parts { - column=busy format=percent precision=0 fallback="—"; }
+        style font_size=42 font_weight=600 { (array)features tnum; }
+    }
+    text "CPU usage over the last second" { style font_size=13 foreground="#ffffffdb" }
+}
+
+view main layout=row {
+    style align=center justify=center
+    row cursor=pointer {
+        style glass=capsule height=34 align=center justify=center { padding 0 18 }
+        text {
+            source provider=cpu table=cpu row=0
+            parts {
+                - text="CPU  "
+                - column=busy format=percent precision=0 fallback="…"
+                - text="  ▾"
+            }
+            style font_weight=600 { (array)features tnum; }
+        }
+        actions {
+            primary-press popup=usage anchor=bottom gravity=bottom grab=#true {
+                size 320 152
+            }
+        }
+    }
+}
+
+output view=main edge=top layer=top height=44 exclusive_zone=0 color_policy=compositor-default {
+    // The bar is continuous. Only the marked trigger reacts to the pointer.
+    glass style=regular appearance=dark tint_amount=0.4 interactive=view popup_backdrop=live
+}

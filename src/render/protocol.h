@@ -67,7 +67,8 @@ enum : uint32_t {
     GB_RENDER_DAMAGE = 4,
     GB_RENDER_FENCE_ERROR = 8,
     GB_RENDER_ANIMATING = 16,
-    GB_RENDER_REGIONS = 32
+    GB_RENDER_REGIONS = 32,
+    GB_RENDER_GLASS_CACHED_SDF = 64
 };
 enum : uint32_t { GB_RENDER_REGIONS_INPUT_OVERFLOW = 1u, GB_RENDER_REGIONS_OPAQUE_OVERFLOW = 2u };
 struct gb_render_region_rect {
@@ -128,7 +129,8 @@ static inline int gb_render_result_read(const uint8_t *bytes, uint32_t length, u
     if (!bytes || !out || length < GB_RENDER_REPLY_BYTES || gb_get_u32(bytes) != length - 4 ||
         (gb_get_u32(bytes + 44) &
          ~(uint32_t)(GB_RENDER_HIT_IMAGE | GB_RENDER_CARET | GB_RENDER_DAMAGE |
-                     GB_RENDER_FENCE_ERROR | GB_RENDER_ANIMATING | GB_RENDER_REGIONS)) ||
+                     GB_RENDER_FENCE_ERROR | GB_RENDER_ANIMATING | GB_RENDER_REGIONS |
+                     GB_RENDER_GLASS_CACHED_SDF)) ||
         !sequence || gb_get_u64(bytes + 8) != sequence)
         return -EPROTO;
     int32_t error = (int32_t)gb_get_u32(bytes + 4);
@@ -140,6 +142,9 @@ static inline int gb_render_result_read(const uint8_t *bytes, uint32_t length, u
         (!error || flags != GB_RENDER_FENCE_ERROR || length != GB_RENDER_REPLY_BYTES ||
          !gb_get_u64(bytes + 16) || !gb_get_u64(bytes + 24) || !gb_get_u64(bytes + 32) ||
          !gb_get_u64(bytes + 48)))
+        return -EPROTO;
+    if ((flags & GB_RENDER_GLASS_CACHED_SDF) &&
+        (!gb_get_u64(bytes + 16) || !gb_get_u64(bytes + 24)))
         return -EPROTO;
     if ((flags & GB_RENDER_HIT_IMAGE) &&
         (!gb_get_u64(bytes + 16) || !gb_get_u64(bytes + 24) || !gb_get_u64(bytes + 48)))
@@ -351,6 +356,9 @@ static inline int gb_render_pixels_meta(uint8_t bytes[GB_RENDER_META_BYTES], uin
 }
 static inline bool gb_render_glass_valid(const struct gb_surface_face *f, gb_raster_scale scale)
 {
+    if (f->delegated &&
+        (!f->layout || !f->material.kind || f->backdrop.revision || f->crop.rect.x1))
+        return false;
     if (f->layout && (!gb_scale_canonical(f->ui_scale) || !gb_scale_canonical(f->backing) ||
                       gb_scale_combine(f->backing, f->ui_scale) != scale))
         return false;
@@ -390,7 +398,7 @@ static inline void gb_render_frame_write(uint8_t bytes[GB_RENDER_FRAME_BYTES], u
     gb_put_u32(bytes + 52, t.background);
     gb_put_u32(bytes + 96, (uint32_t)t.face.material.kind | (t.face.layout ? 256u : 0u) |
                                ((uint32_t)t.face.feedback.contact << 9) |
-                               (t.face.interactive ? 2048u : 0u));
+                               (t.face.interactive ? 2048u : 0u) | (t.face.delegated ? 4096u : 0u));
     memcpy(bytes + 100, &t.face.material.radius, 4);
     gb_put_u64(bytes + 104, t.face.backing);
     gb_put_u32(bytes + 112, t.face.width);
@@ -512,7 +520,8 @@ static inline int gb_render_frame_target(const uint8_t bytes[GB_RENDER_FRAME_BYT
     target.face.width = gb_get_u32(bytes + 112);
     target.face.height = gb_get_u32(bytes + 116);
     target.face.interactive = (face & 2048u) != 0;
-    target.face.feedback.contact = (enum gb_glass_contact)((face & ~2048u) >> 9);
+    target.face.delegated = (face & 4096u) != 0;
+    target.face.feedback.contact = (enum gb_glass_contact)((face & ~6144u) >> 9);
     memcpy(&target.face.material.tint_amount, bytes + 120, 4);
     memcpy(&target.face.feedback.x, bytes + 124, 4);
     memcpy(&target.face.feedback.y, bytes + 128, 4);
@@ -522,7 +531,8 @@ static inline int gb_render_frame_target(const uint8_t bytes[GB_RENDER_FRAME_BYT
     memcpy(&target.face.feedback.glow, bytes + 144, 4);
     memcpy(&target.face.feedback.spread, bytes + 148, 4);
     target.face.feedback.press_source = gb_get_u64(bytes + 152);
-    if (!gb_render_glass_valid(&target.face, target.scale) ||
+    if ((target.face.delegated && (gb_get_u32(bytes + 92) & GB_RENDER_FRAME_CROP)) ||
+        !gb_render_glass_valid(&target.face, target.scale) ||
         target.face.material.kind > GB_MATERIAL_CLEAR_DARK_INACTIVE ||
         !isfinite(target.face.material.radius) ||
         (target.face.material.radius < 0 && target.face.material.radius != -1) ||

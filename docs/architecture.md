@@ -6,7 +6,7 @@ Gaybar is a Wayland-only desktop shell bar built in C23 around three strict arch
 
 - **Linux 6.18+ raw `io_uring` only**: Compiled against the Linux 6.18 UAPI; startup probes required `IORING_FEAT_*` flags and `IORING_OP_*` opcodes and formats pinpoint sysctl/seccomp/kernel diagnostics on mismatch. Zero `liburing`, zero `epoll` fallback, and zero legacy kernel shims in production code.
 - **Pure Wayland**: Zero X11, XCB, GLX, XEmbed, EWMH or Xwayland dependencies. Layer surfaces use `zwlr_layer_shell_v1` v4+, `wp_viewporter`, `wp_fractional_scale_v1`, `xdg_wm_base` + `xdg_popup`, `wl_seat` v8+, `wp_cursor_shape_manager_v1`, `zwp_text_input_v3`, `xdg_activation_v1`, `wp_color_manager_v1`, `zwp_linux_dmabuf_feedback_v1` v5+, and `wp_linux_drm_syncobj_manager_v1`.
-- **Single schema and module ABI**: Configuration `schema 1` (`GDC1` native artifact **version 35**) and portable Wasm **ABI 15** (`GBP1`). Older versions reject immediately without compatibility adapters.
+- **Single schema and module ABI**: Configuration `schema 1` (`GDC1` native artifact **version 37**) and portable Wasm **ABI 15** (`GBP1`). Older versions reject immediately without compatibility adapters.
 - **Dual-architecture native hosts**: First-class `x86_64-linux` and `aarch64-linux` support across GCC 16 and Clang 21 with GNU `ld`, `mold`, and `wild`. Bundled `.wasm` providers are architecture-neutral; content-addressed `.gba` AOT capsules are compiled and CPU-feature-certified locally per host.
 
 ## Process topology and failure isolation
@@ -39,7 +39,7 @@ Every phase boundary validates structure once and exports pointer-free, immutabl
 | Artifact | Magic / Version | Producer -> Consumer | Role |
 |---|---|---|---|
 | `GBC1` | `0x31434247` | `kdl.c` -> `schema.c`, Wasm SDK | Breadth-first typed configuration image (`24 B` records) with `O(1)`-space subtree projection |
-| `GDC1` | `0x31434447` v35 | `gaybar-configure` -> `gaybar` | Sealed `memfd` carrying compiled views (`40 B` nodes), NFA output selectors, `when` plans, bindings, actions, popup plans and provenance |
+| `GDC1` | `0x31434447` v37 | `gaybar-configure` -> `gaybar` | Sealed `memfd` carrying compiled views (`40 B` nodes), NFA output selectors, `when` plans, bindings, actions, popup plans and provenance |
 | `GBW4` | `0x34574247` v4 | Supervisor <-> Workers | `32 B`-header framed Unix-socket RPC with epoch/sequence matching and `SCM_RIGHTS` resource transfer |
 | `GBP1` | `0x31504247` ABI 15 | Broker <-> Wasm SDK | `32 B`-header batched provider events (`1..16`) and commands (`256..275`) |
 | `GBM2` | `0x324d4247` | Wasm SDK -> `gaybar-prepare` -> Views | Typed relational table (`40 B` header, sorted unique `u64` row IDs, nullable bitmaps, image catalog, validated UTF-8 arena) |
@@ -53,6 +53,7 @@ Every phase boundary validates structure once and exports pointer-free, immutabl
 | `GSF6` / `GGF4` | `160 B` header | `gaybar` to render / GPU worker | CPU or DMA-BUF frame, glass tint and contact, original press location, spring and glow sample, and current pressed source identity. For view-based glass, the scale word carries the UI factor. The worker composes it with the separate backing factor. For moving wallpaper, a 32-byte extension before the IME overlays carries the bound and frame revisions plus the crop bounds. One descriptor supplies the packed pixels for this draw. The reply carries damage and `sp120` input and opaque regions. |
 | Wallpaper `GWR1` | `64 B` | Host to wallpaper worker | The render step includes a physical capture rectangle and a writable slot. An empty rectangle requests no bar pixels. |
 | Wallpaper `GWP2` / `GWR2` / `GWT3` | `40 B` per planned or resolved output, `88 B` transition request | Configuration to wallpaper workers | The presenter receives the configured duration for the material spring and the appearance slider independently of the optional sRGB tint. The Wasm subtree format remains `GWP1`. |
+| [Live popup glass](../protocol/gaybar-live-glass-v2.xml) | Wayland private v2 | Gaybar to the optional niri build | Immutable lens group and double-buffered material state. A delegated frame keeps the foreground lift and sends its distance-field phase in the renderer reply. Backdrop textures stay with the compositor. |
 | `GBI1` | Control IPC | `gaybar inspect` / `reload` <-> `gaybar` | `0600` `SO_PEERCRED`-authenticated non-blocking inspection and transactional reload protocol |
 
 ## Summary of decisive empirical selections
@@ -70,7 +71,7 @@ Key mechanism choices were confirmed with rotating multi-process runs on pinned 
 
 | Path | Contents |
 |---|---|
-| [`src/cli/`](../src/cli/), [`src/app/`](../src/app/), [`src/config/`](../src/config/) | Zero-allocation CLI, session/reload/inspect orchestration, iterative KDL v2 reader, `GDC1` v35 compiler, built-in templates |
+| [`src/cli/`](../src/cli/), [`src/app/`](../src/app/), [`src/config/`](../src/config/) | Zero-allocation CLI, session/reload/inspect orchestration, iterative KDL v2 reader, `GDC1` v37 compiler, built-in templates |
 | [`src/reactor/`](../src/reactor/), [`src/worker/`](../src/worker/), [`src/artifact/`](../src/artifact/), [`src/compiler/`](../src/compiler/) | Linux 6.18 raw `io_uring`, `GBW4` `pidfd` worker supervisor, `.gba` cache, lazy LLVM 21 AOT compiler |
 | [`src/broker/`](../src/broker/), [`src/model/`](../src/model/), [`src/module/`](../src/module/), [`src/net/`](../src/net/), [`src/civil/`](../src/civil/) | Capability broker, `GBM2` model service, C23 Wasm SDK, pinned `zbus` wire codec, NSS/IDNA resolver, ICU 79.1 calendar backend |
 | [`src/scene/`](../src/scene/), [`src/render/`](../src/render/), [`src/gpu/`](../src/gpu/), [`src/image/`](../src/image/), [`src/media/`](../src/media/) | View/style/box/unified `layout.{h,c}`/geometry/paint/hit engines, Software F16 & Skia Graphite Vulkan services, PQ16 table generators, `GPI1` media/SVG/icon decoder |

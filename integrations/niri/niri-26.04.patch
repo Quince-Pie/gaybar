@@ -1,0 +1,156 @@
+--- a/build.rs
++++ b/build.rs
+@@ -1,4 +1,8 @@
+ fn main() {
++    let path = std::env::var("GAYBAR_GLASS_DIR").expect("path to the Gaybar optics archive");
++    println!("cargo:rustc-link-search=native={path}");
++    println!("cargo:rerun-if-env-changed=GAYBAR_GLASS_DIR");
++    println!("cargo:rerun-if-changed={path}/libgaybar_glass.a");
+     println!("cargo:rustc-check-cfg=cfg(have_libinput_plugin_system)");
+     if pkg_config::Config::new()
+         .atleast_version("1.30.0")
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -738,6 +738,12 @@
+             is_session_instance,
+         );
+         backend.init(&mut niri);
++        if backend
++            .with_primary_renderer(crate::render_helpers::live_glass::supported)
++            .unwrap_or(false)
++        {
++            crate::protocols::gaybar::register(&niri);
++        }
+
+         let mut state = Self { backend, niri };
+
+--- a/src/protocols/mod.rs
++++ b/src/protocols/mod.rs
+@@ -1,6 +1,7 @@
+ pub mod ext_workspace;
+ pub mod foreign_toplevel;
+ pub mod gamma_control;
++pub mod gaybar;
+ pub mod mutter_x11_interop;
+ pub mod output_management;
+ pub mod screencopy;
+--- a/src/layer/mapped.rs
++++ b/src/layer/mapped.rs
+@@ -61,6 +61,7 @@
+         SolidColor = SolidColorRenderElement,
+         Shadow = ShadowRenderElement,
+         BackgroundEffect = BackgroundEffectElement,
++        GlassForeground = crate::render_helpers::live_glass::Foreground<R>,
+     }
+ }
+
+@@ -287,6 +288,25 @@
+             let popup_geo = popup.geometry();
+             let surface_loc = location + (offset - popup_geo.loc).to_f64();
+
++            let glass = if matches!(popup, PopupKind::Xdg(_)) {
++                let target = ctx.target;
++                match crate::render_helpers::live_glass::element(
++                    ctx.as_gles().renderer,
++                    target,
++                    ns,
++                    surface,
++                    surface_loc,
++                    self.scale,
++                    xray_pos.zoom,
++                    alpha,
++                ) {
++                    Ok(glass) => glass,
++                    Err(()) => continue,
++                }
++            } else {
++                None
++            };
++
+             push_elements_from_surface_tree(
+                 ctx.renderer,
+                 surface,
+@@ -294,9 +314,21 @@
+                 scale,
+                 alpha,
+                 Kind::ScanoutCandidate,
+-                &mut |elem| push(elem.into()),
++                &mut |elem| {
++                    if let Some((plan, _)) = &glass {
++                        let fg = crate::render_helpers::live_glass::Foreground(elem, plan.clone());
++                        push(fg.into());
++                    } else {
++                        push(elem.into());
++                    }
++                },
+             );
+
++            if let Some((_, glass)) = glass {
++                push(BackgroundEffectElement::from(glass).into());
++                continue;
++            }
++
+             let geometry = Rectangle::new(location + offset.to_f64(), popup_geo.size.to_f64());
+             let surface_off = popup_geo.loc.upscale(-1).to_f64();
+             let surface_anim_scale = Scale::from(1.);
+--- a/src/render_helpers/mod.rs
++++ b/src/render_helpers/mod.rs
+@@ -35,6 +35,7 @@
+ pub mod effect_buffer;
+ pub mod framebuffer_effect;
+ pub mod gradient_fade_texture;
++pub mod live_glass;
+ pub mod memory;
+ pub mod offscreen;
+ pub mod primary_gpu_texture;
+--- a/src/render_helpers/framebuffer_effect.rs
++++ b/src/render_helpers/framebuffer_effect.rs
+@@ -16,6 +16,7 @@
+ use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+ use crate::render_helpers::background_effect::RenderParams;
+ use crate::render_helpers::blur::{Blur, BlurOptions};
++use crate::render_helpers::live_glass;
+ use crate::render_helpers::renderer::AsGlesFrame as _;
+ use crate::render_helpers::shaders::{mat3_uniform, Shaders};
+ use crate::utils::region::TransformedRegion;
+@@ -28,6 +29,7 @@
+
+ #[derive(Debug)]
+ pub struct FramebufferEffectElement {
++    pub(super) glass: Option<std::rc::Rc<live_glass::Plan>>,
+     id: Id,
+     commit: CommitCounter,
+     geometry: Rectangle<f64, Logical>,
+@@ -79,6 +81,7 @@
+         }
+
+         FramebufferEffectElement {
++            glass: None,
+             id,
+             commit: self.commit,
+             geometry: params.geometry,
+@@ -163,6 +166,9 @@
+         let _span = tracy_client::span!("FramebufferEffectElement::capture_framebuffer");
+         let location = gpu_span_location!("FramebufferEffectElement::capture_framebuffer");
+         frame.with_gpu_span(location, |frame| {
++            if let Some(plan) = &self.glass {
++                return live_glass::capture(plan, frame, src, dst, cache);
++            }
+             let output_rect = Rectangle::from_size(frame.output_size());
+             let transform = frame.transformation();
+
+@@ -328,8 +334,14 @@
+         cache: Option<&UserDataMap>,
+     ) -> Result<(), GlesError> {
+         let Some(cache) = cache else {
++            if let Some(plan) = &self.glass {
++                plan.failed();
++            }
+             return Ok(());
+         };
++        if let Some(plan) = &self.glass {
++            return live_glass::draw(plan, frame, dst, damage, cache);
++        }
+         let Some(inner) = cache.get::<RefCell<Inner>>() else {
+             return Ok(());
+         };

@@ -268,6 +268,11 @@ struct gb_decl_node_when {
 struct gb_decl_alias {
     uint32_t source, patterns[4], flags;
 };
+enum gb_popup_backdrop : uint8_t {
+    GB_POPUP_BACKDROP_AUTO,
+    GB_POPUP_BACKDROP_COMPOSITOR,
+    GB_POPUP_BACKDROP_LIVE,
+};
 struct gb_decl_output {
     uint32_t source, bar, view, style, autohide; /* bar NONE means "main". */
     uint32_t patterns[4]; /* name, description, make, model; NONE is universal. */
@@ -282,6 +287,7 @@ struct gb_decl_output {
     uint8_t autohide_present, exclusive_edge, input_region, migration_mode, glass_kind,
         glass_backdrop;
     bool glass_interactive;
+    uint8_t popup_backdrop;
     uint64_t reveal_ns, hide_ns, configure_timeout_ns;
 };
 enum : uint32_t {
@@ -355,6 +361,7 @@ struct gb_output_effective {
     uint8_t layer, keyboard, exclusive_mode, color_policy, exclusive_edge, input_region;
     uint8_t migration_mode, glass_backdrop;
     bool visible, autohide_enabled, glass_interactive;
+    uint8_t popup_backdrop;
     struct gb_style_declaration *styles;
     uint32_t style_count, style_capacity;
 };

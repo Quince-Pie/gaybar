@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare the two production bar renderers against offscreen macOS 27 AppKit frames."""
+"""Compare the bar renderers and optional niri GLES passes with macOS 27 AppKit frames."""
 
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -380,9 +381,22 @@ def replay(out: Path, tools: Path, engine: str, *extra: Path) -> bool:
     """Reject an incomplete replay even when older results are present."""
     with tempfile.TemporaryDirectory(dir=out) as staging:
         current = Path(staging)
-        subprocess.run(
-            [tools / f"glass-{engine}", "--glass-frames", current, *extra], check=True
-        )
+        if engine == "niri":
+            subprocess.run(
+                [
+                    tools,
+                    "--ignored",
+                    "--exact",
+                    "render_helpers::live_glass::replay::egl_replay",
+                ],
+                env=os.environ | {"GAYBAR_GLASS_FRAMES": str(current)},
+                check=True,
+            )
+        else:
+            subprocess.run(
+                [tools / f"glass-{engine}", "--glass-frames", current, *extra],
+                check=True,
+            )
         frames = []
         for i, scene in enumerate(scenes()):
             w, h = scene.extent
@@ -412,11 +426,14 @@ def main() -> None:
         "--bin", type=Path, help="bin directory from the glass-parity Nix package"
     )
     parser.add_argument("--gpu", type=Path, help="also replay on this DRM render node")
+    parser.add_argument(
+        "--niri-tests", type=Path, help="niri-glass-tests from niri-glass^glassTests"
+    )
     args = parser.parse_args()
     if args.gpu and not args.bin:
         parser.error("--gpu requires --bin")
-    if not (args.mac or args.bin or args.write_samples):
-        parser.error("choose --mac, --bin, or --write-samples")
+    if not (args.mac or args.bin or args.write_samples or args.niri_tests):
+        parser.error("choose --mac, --bin, --niri-tests or --write-samples")
     out = args.directory.resolve()
     out.mkdir(parents=True, exist_ok=True)
     generated: set[str] = set()
@@ -432,13 +449,16 @@ def main() -> None:
         )
     if args.write_samples:
         write_samples(out, args.write_samples)
+    ok = True
     if args.bin:
         tools = args.bin.resolve()
         ok = replay(out, tools, "software")
         if args.gpu:
             ok &= replay(out, tools, "graphite", args.gpu)
-        if not ok:
-            raise SystemExit("A frame exceeded the comparison limits.")
+    if args.niri_tests:
+        ok &= replay(out, args.niri_tests.resolve(), "niri")
+    if not ok:
+        raise SystemExit("A frame exceeded the comparison limits.")
 
 
 if __name__ == "__main__":

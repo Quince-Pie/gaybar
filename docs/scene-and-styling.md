@@ -1,6 +1,6 @@
 # Retained view snapshots, layout geometry and visual styling
 
-`src/scene/` lowers compiled `GDC1` v35 declarations and live `GBM2` provider models into sealed `GSI4` scenes, inline same-topology `GSP2` patches, paint-ordered draw streams, and `GHI2` hit maps without pointer-tree reconstruction, recursive stack walks, or redundant style flattening.
+`src/scene/` lowers compiled `GDC1` v37 declarations and live `GBM2` provider models into sealed `GSI4` scenes, inline same-topology `GSP2` patches, paint-ordered draw streams, and `GHI2` hit maps without pointer-tree reconstruction, recursive stack walks, or redundant style flattening.
 
 ## Retained view snapshots and node-level `when` (`src/scene/view.c`, `view_program.c`)
 

@@ -949,8 +949,9 @@ static bool same_backdrop_inputs(const gb_surface_backdrop &a, const gb_surface_
 static bool same_face_inputs(const gb_surface_face &a, const gb_surface_face &b)
 {
     return a.material.kind == b.material.kind && a.material.radius == b.material.radius &&
-           a.interactive == b.interactive && a.ui_scale == b.ui_scale &&
-           a.cached_sdf == b.cached_sdf && a.material.tint_amount == b.material.tint_amount &&
+           a.interactive == b.interactive && a.delegated == b.delegated &&
+           a.ui_scale == b.ui_scale && a.cached_sdf == b.cached_sdf &&
+           a.material.tint_amount == b.material.tint_amount &&
            !std::memcmp(&a.feedback, &b.feedback, sizeof(a.feedback)) && a.width == b.width &&
            a.height == b.height && a.backing == b.backing && a.layout == b.layout &&
            span_equal(a.elements, b.elements) && same_backdrop_inputs(a.backdrop, b.backdrop);

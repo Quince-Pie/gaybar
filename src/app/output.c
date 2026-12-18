@@ -24,7 +24,8 @@ int gb_output_surface_config(const struct gb_output_effective *e, struct gb_surf
         return -EINVAL;
     if (e->keyboard > 2 || e->exclusive_edge > 4 || e->exclusive_mode > 3 ||
         e->input_region > GB_INPUT_REGION_INTERACTIVE ||
-        e->glass_backdrop > GB_GLASS_BACKDROP_COMPOSITOR)
+        e->glass_backdrop > GB_GLASS_BACKDROP_COMPOSITOR ||
+        e->popup_backdrop > GB_POPUP_BACKDROP_LIVE)
         return -EINVAL;
     bool horizontal = e->edge == GB_EDGE_TOP || e->edge == GB_EDGE_BOTTOM;
     uint8_t excl_mode = e->exclusive_mode == 3 ? (horizontal ? 1u : 2u) : e->exclusive_mode;
@@ -98,7 +99,7 @@ enum gb_output_change gb_output_compare(const struct gb_output_effective *a,
                      GB_OUTPUT_SAMPLE_NODE | GB_OUTPUT_CONFIGURE_TIMEOUT | GB_OUTPUT_MIGRATION)) ||
         a->glass.kind != b->glass.kind || a->glass.radius != b->glass.radius ||
         a->glass.tint_amount != b->glass.tint_amount ||
-        a->glass_interactive != b->glass_interactive ||
+        a->glass_interactive != b->glass_interactive || a->popup_backdrop != b->popup_backdrop ||
         a->glass_elements.length != b->glass_elements.length ||
         (a->glass_elements.length &&
          memcmp(a->glass_elements.data, b->glass_elements.data, a->glass_elements.length)) ||

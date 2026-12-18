@@ -45,7 +45,8 @@ enum gb_shell_capability : uint32_t {
     GB_SHELL_POPUP = 8192,
     GB_SHELL_TABLET = 16384,
     GB_SHELL_DATA_DEVICE = 32768,
-    GB_SHELL_BACKGROUND_EFFECT = 65536
+    GB_SHELL_BACKGROUND_EFFECT = 65536,
+    GB_SHELL_LIVE_GLASS = 131072
 };
 /* Half-open rectangle in 1/120 design logical pixel coordinates (sp120). */
 struct gb_sp120_rect {
@@ -133,6 +134,10 @@ void gb_surface_face_space(const struct gb_surface *surface, uint32_t *width, ui
 void gb_surface_output_placement(const struct gb_surface *surface, uint32_t out_wl_w,
                                  uint32_t out_wl_h, double *wl_x_out, double *wl_y_out,
                                  bool *docked_out);
+int gb_surface_stage_glass(struct gb_surface *surface, const struct gb_frame *frame,
+                           uint64_t revision, struct gb_panel_material material, double radius,
+                           struct gb_bytes elements, uint32_t hover, uint32_t press,
+                           const struct gb_glass_feedback *feedback, bool cached_sdf);
 int gb_surface_stage_blur(struct gb_surface *surface, const struct gb_frame *frame,
                           uint64_t revision, enum gb_material_kind kind, double radius,
                           struct gb_bytes elements, struct gb_glass_lift lift);

@@ -161,10 +161,30 @@ void wm_panel_plan_free(struct wm_panel_plan *plan)
     *plan = (struct wm_panel_plan){};
 }
 
+size_t wm_panel_plan_peak_bytes(size_t count)
+{
+    /* At most one component per input. Sort records and all three
+     * union-find arrays are still live when clusters are allocated. */
+    size_t bytes;
+    constexpr size_t per = sizeof(struct wm_panel_resolved_elem) + sizeof(struct elem_box_sort) +
+                           3 * sizeof(uint32_t) + sizeof(struct wm_panel_cluster);
+    return ckd_mul(&bytes, count, per) ? SIZE_MAX : bytes;
+}
+
 int wm_panel_plan_build(struct wm_panel_plan *out, uint32_t target_w, uint32_t target_h,
                         uint32_t kind, double backing_scale, float tint_amount,
                         const struct wm_panel_elem *elems, size_t count, double default_radius,
                         double spacing, size_t budget)
+{
+    return wm_panel_plan_build_limited(out, target_w, target_h, kind, backing_scale, tint_amount,
+                                       elems, count, default_radius, spacing, budget, UINT64_MAX);
+}
+
+int wm_panel_plan_build_limited(struct wm_panel_plan *out, uint32_t target_w, uint32_t target_h,
+                                uint32_t kind, double backing_scale, float tint_amount,
+                                const struct wm_panel_elem *elems, size_t count,
+                                double default_radius, double spacing, size_t budget,
+                                uint64_t pair_budget)
 {
     if (!out)
         return -EINVAL;
@@ -330,6 +350,13 @@ int wm_panel_plan_build(struct wm_panel_plan *out, uint32_t target_w, uint32_t t
         for (uint32_t j = i + 1u; j < valid_n; ++j) {
             if (boxes[j].x0 > boxes[i].x1)
                 break;
+            if (!pair_budget) {
+                free_sized(boxes, sort_bytes);
+                free_sized(uf_buf, uf_bytes);
+                free_sized(raw_elems, elem_bytes);
+                return -E2BIG;
+            }
+            --pair_budget;
             if (boxes[j].y0 <= boxes[i].y1 && boxes[j].y1 >= boxes[i].y0) {
                 uint32_t ri = uf_find(parent, boxes[i].orig_idx);
                 uint32_t rj = uf_find(parent, boxes[j].orig_idx);
@@ -1102,65 +1129,32 @@ static int crop_sync(int fd, bool begin)
     return rc < 0 ? -errno : 0;
 }
 
-int wm_panel_pyramid_build(struct wm_panel_pyramid *out, const struct wm_panel_capture *capture,
-                           int wall_fd, const struct wm_backdrop_crop *crop, size_t budget,
-                           wm_panel_dispatch *dispatch)
+int wm_panel_grid_prepare(struct wm_panel_grid *grid, const struct wm_panel_capture *capture)
 {
-    if (!out)
+    if (!grid || !capture)
         return -EINVAL;
-    *out = (struct wm_panel_pyramid){};
-    if (!capture || wall_fd < 0)
-        return -EINVAL;
+    *grid = (struct wm_panel_grid){};
     if (!capture->wall_w)
         return 0;
-    uint32_t wall_w = capture->wall_w, wall_h = capture->wall_h;
-    double wall_scale_x = capture->wall_scale_x, wall_scale_y = capture->wall_scale_y;
-    double wall_origin_x = capture->wall_origin_x, wall_origin_y = capture->wall_origin_y;
-    double origin_x = wall_origin_x / wall_scale_x;
-    double origin_y = ((double)wall_h - wall_origin_y) / wall_scale_y;
-    double s = (double)capture->scale;
     int32_t sb_x = capture->reduced[0], sb_y = capture->reduced[1];
+    if (sb_x < 0 || sb_y < 0 || sb_x >= capture->reduced[2] || sb_y >= capture->reduced[3] ||
+        !isfinite(capture->scale) || capture->scale <= 0.f || capture->scale > 1.f ||
+        !isfinite(capture->blur_min) || !isfinite(capture->blur_max) ||
+        capture->wall_scale_x <= 0. || capture->wall_scale_y <= 0.)
+        return -EINVAL;
     int32_t sb_w = capture->reduced[2] - sb_x, sb_h = capture->reduced[3] - sb_y;
-
-    struct wm_backdrop_rect full = {0, 0, wall_w, wall_h};
-    struct wm_backdrop_rect src = crop ? crop->rect : full;
-    bool dma = crop && crop->dmabuf;
-    struct wm_backdrop_rect need = wm_panel_capture_region(capture);
-    if (!wm_backdrop_contains(full, src) || !wm_backdrop_contains(src, need))
-        return -ESTALE;
-    int32_t row_y0 = (int32_t)need.y0, row_y1 = (int32_t)need.y1;
-    int32_t row_count = row_y1 - row_y0;
-    uint32_t stride = src.x1 - src.x0;
-    size_t row_stride, total_wall_bytes, strip_bytes;
-    if (ckd_mul(&row_stride, (size_t)stride, 4u) ||
-        ckd_mul(&total_wall_bytes, row_stride, src.y1 - src.y0) ||
-        ckd_mul(&strip_bytes, row_stride, (size_t)row_count))
-        return -EOVERFLOW;
-
-    struct stat st;
-    if (fstat(wall_fd, &st) < 0)
-        return -errno;
-    if ((!dma && !S_ISREG(st.st_mode)) || st.st_size < 0 || (uint64_t)st.st_size < total_wall_bytes)
-        return -EINVAL;
-
-    long page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0)
-        return -EINVAL;
-    size_t raw_off = (size_t)(need.y0 - src.y0) * row_stride;
-    size_t map_off = dma ? 0 : (raw_off / (size_t)page_sz) * (size_t)page_sz;
-    size_t lead = raw_off - map_off;
-    size_t map_len = 0;
-    if (ckd_add(&map_len, lead, strip_bytes))
-        return -EOVERFLOW;
-
-    /* Capture at scale s using QuartzCore's 4-tap downsample4 offsets (+-t). */
+    double s = (double)capture->scale;
+    double origin_x = capture->wall_origin_x / capture->wall_scale_x;
+    double origin_y = ((double)capture->wall_h - capture->wall_origin_y) / capture->wall_scale_y;
+    if (!isfinite(origin_x) || !isfinite(origin_y))
+        return -ERANGE;
     /* Blur pyramid layout matching prepare_blur_mipmap @0x18a9029d4. */
     double source_scale = s;
     int32_t source_origin[2] = {sb_x, sb_y};
-    uint32_t mip_w[WM_PANEL_MAX_MIP_LEVELS] = {};
-    uint32_t mip_h[WM_PANEL_MAX_MIP_LEVELS] = {};
+    uint32_t *mip_w = grid->w;
+    uint32_t *mip_h = grid->h;
     uint32_t n_mips = 1u;
-    int32_t base_off[2] = {0, 0};
+    int32_t *base_off = grid->base_off;
     bool no_base = false, clamp_edges = false;
 
     if (capture->blur_max > 0.f) {
@@ -1242,7 +1236,7 @@ int wm_panel_pyramid_build(struct wm_panel_pyramid *out, const struct wm_panel_c
     // beside it. Clamping each sample to texel centers within its own
     // rectangle avoids guard rows and keeps the footprint near 1.5 WH.
     uint32_t atlas_w = mip_w[0], atlas_h = mip_h[0];
-    uint32_t mip_y[WM_PANEL_MAX_MIP_LEVELS] = {}, mip_x[WM_PANEL_MAX_MIP_LEVELS] = {};
+    uint32_t *mip_y = grid->y, *mip_x = grid->x;
     uint32_t side = mip_h[0];
     if (n_mips > 1u) {
         mip_y[1] = side;
@@ -1260,6 +1254,79 @@ int wm_panel_pyramid_build(struct wm_panel_pyramid *out, const struct wm_panel_c
     if (atlas_w > INT32_MAX || atlas_h > INT32_MAX)
         return -EOVERFLOW;
     bool half_float = capture->active && capture->blur_max == 0.f;
+    grid->levels = n_mips;
+    grid->atlas_w = atlas_w;
+    grid->atlas_h = atlas_h;
+    grid->source_scale = (float)source_scale;
+    grid->half_float = half_float;
+    grid->no_base = no_base;
+    grid->clamp_edges = clamp_edges;
+    /* Bar pixel (px, py) -> pyramid level-0 normalized UV [0, 1]:
+     * level0_texel = px * source_scale - source_origin; uv = level0_texel / mip_0_wh. */
+    grid->uv_scale[0] = (float)(source_scale / (double)mip_w[0]);
+    grid->uv_scale[1] = (float)(-source_scale / (double)mip_h[0]);
+    grid->uv_bias[0] = (float)((origin_x * source_scale - source_origin[0]) / mip_w[0]);
+    grid->uv_bias[1] = (float)((origin_y * source_scale - source_origin[1]) / mip_h[0]);
+    return 0;
+}
+
+int wm_panel_pyramid_build(struct wm_panel_pyramid *out, const struct wm_panel_capture *capture,
+                           int wall_fd, const struct wm_backdrop_crop *crop, size_t budget,
+                           wm_panel_dispatch *dispatch)
+{
+    if (!out)
+        return -EINVAL;
+    *out = (struct wm_panel_pyramid){};
+    if (!capture || wall_fd < 0)
+        return -EINVAL;
+    if (!capture->wall_w)
+        return 0;
+    uint32_t wall_w = capture->wall_w, wall_h = capture->wall_h;
+    double wall_scale_x = capture->wall_scale_x, wall_scale_y = capture->wall_scale_y;
+    double wall_origin_x = capture->wall_origin_x, wall_origin_y = capture->wall_origin_y;
+    struct wm_panel_grid grid;
+    int status = wm_panel_grid_prepare(&grid, capture);
+    if (status)
+        return status;
+    double s = (double)capture->scale;
+    int32_t sb_x = capture->reduced[0], sb_y = capture->reduced[1];
+    int32_t sb_w = capture->reduced[2] - sb_x, sb_h = capture->reduced[3] - sb_y;
+
+    struct wm_backdrop_rect full = {0, 0, wall_w, wall_h};
+    struct wm_backdrop_rect src = crop ? crop->rect : full;
+    bool dma = crop && crop->dmabuf;
+    struct wm_backdrop_rect need = wm_panel_capture_region(capture);
+    if (!wm_backdrop_contains(full, src) || !wm_backdrop_contains(src, need))
+        return -ESTALE;
+    int32_t row_y0 = (int32_t)need.y0, row_y1 = (int32_t)need.y1;
+    int32_t row_count = row_y1 - row_y0;
+    uint32_t stride = src.x1 - src.x0;
+    size_t row_stride, total_wall_bytes, strip_bytes;
+    if (ckd_mul(&row_stride, (size_t)stride, 4u) ||
+        ckd_mul(&total_wall_bytes, row_stride, src.y1 - src.y0) ||
+        ckd_mul(&strip_bytes, row_stride, (size_t)row_count))
+        return -EOVERFLOW;
+
+    struct stat st;
+    if (fstat(wall_fd, &st) < 0)
+        return -errno;
+    if ((!dma && !S_ISREG(st.st_mode)) || st.st_size < 0 || (uint64_t)st.st_size < total_wall_bytes)
+        return -EINVAL;
+
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0)
+        return -EINVAL;
+    size_t raw_off = (size_t)(need.y0 - src.y0) * row_stride;
+    size_t map_off = dma ? 0 : (raw_off / (size_t)page_sz) * (size_t)page_sz;
+    size_t lead = raw_off - map_off;
+    size_t map_len = 0;
+    if (ckd_add(&map_len, lead, strip_bytes))
+        return -EOVERFLOW;
+
+    uint32_t atlas_w = grid.atlas_w, atlas_h = grid.atlas_h, n_mips = grid.levels;
+    const uint32_t *mip_w = grid.w, *mip_h = grid.h, *mip_y = grid.y, *mip_x = grid.x;
+    const int32_t *base_off = grid.base_off;
+    bool no_base = grid.no_base, clamp_edges = grid.clamp_edges, half_float = grid.half_float;
     size_t texel = half_float ? 8u : 4u;
     size_t atlas_pixels = 0, atlas_bytes = 0;
     if (ckd_mul(&atlas_pixels, (size_t)atlas_w, (size_t)atlas_h) ||
@@ -1432,14 +1499,10 @@ release:
     out->atlas_w = atlas_w;
     out->atlas_h = atlas_h;
     out->levels = n_mips;
-    out->source_scale = (float)source_scale;
-    out->blur_texel_scale = (float)source_scale * 1.6f;
+    out->source_scale = grid.source_scale;
+    out->blur_texel_scale = grid.source_scale * 1.6f;
 
-    /* Bar pixel (px, py) -> pyramid level-0 normalized UV [0, 1]:
-     * level0_texel = px * source_scale - source_origin; uv = level0_texel / mip_0_wh. */
-    out->uv_scale[0] = (float)(source_scale / (double)mip_w[0]);
-    out->uv_scale[1] = (float)(-source_scale / (double)mip_h[0]);
-    out->uv_bias[0] = (float)((origin_x * source_scale - source_origin[0]) / mip_w[0]);
-    out->uv_bias[1] = (float)((origin_y * source_scale - source_origin[1]) / mip_h[0]);
+    memcpy(out->uv_scale, grid.uv_scale, sizeof(out->uv_scale));
+    memcpy(out->uv_bias, grid.uv_bias, sizeof(out->uv_bias));
     return 0;
 }

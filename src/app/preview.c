@@ -94,7 +94,7 @@ struct popup_view {
     uint64_t measured_revision;
     uint32_t max_width, max_height;
     uint32_t on_close_action;
-    bool dirty, waiting, seen_open, on_open_done, ready_seen;
+    bool dirty, waiting, seen_open, on_open_done, ready_seen, live_glass;
 };
 struct view {
     struct view *next;
@@ -113,7 +113,7 @@ struct view {
     uint64_t material_geometry, material_revision;
     gb_raster_scale material_scale;
     struct gb_glass_motion glass_motion;
-    bool material_wait, frame_used_wallpaper;
+    bool material_wait, frame_used_wallpaper, frame_cached_sdf;
     struct gb_glass_backdrop_state backdrop;
     uint64_t frame_crop;
     bool crop_missed;
@@ -988,11 +988,16 @@ static int stage_view_material(struct view *v, const struct gb_frame *frame)
                                                : v->effective.glass_elements;
             struct gb_glass_lift lift = {};
             const struct gb_glass_feedback *f = &v->frame_feedback;
-            if (!controls && f->lift != 0.f) {
+            bool live = v->popup && v->popup->live_glass;
+            uint32_t hover = 0;
+            if (!controls && (f->lift != 0.f || (live && (f->contact || f->glow > 0.f)))) {
                 uint32_t w, h;
                 gb_raster_scale backing;
                 gb_surface_face_space(v->surface, &w, &h, &backing);
                 double side = 0;
+                if (live && f->contact)
+                    hover = gb_glass_hit(group, w, h, radius, 1. / gb_scale_factor(backing),
+                                         (double)f->x, (double)f->y, &side);
                 uint32_t hit = gb_glass_hit(group, w, h, radius, 1. / gb_scale_factor(backing),
                                             (double)f->press_x, (double)f->press_y, &side);
                 uint32_t count;
@@ -1004,8 +1009,13 @@ static int stage_view_material(struct view *v, const struct gb_frame *frame)
                     lift.zoom = gb_glass_zoom((float)side, f->lift);
                 }
             }
-            r = gb_surface_stage_blur(v->surface, frame, v->material_revision,
-                                      v->effective.glass.kind, radius, group, lift);
+            if (live)
+                r = gb_surface_stage_glass(v->surface, frame, v->material_revision,
+                                           v->effective.glass, radius, group, hover, lift.element,
+                                           f, v->frame_cached_sdf);
+            else
+                r = gb_surface_stage_blur(v->surface, frame, v->material_revision,
+                                          v->effective.glass.kind, radius, group, lift);
         }
         if (r == -EAGAIN) {
             enqueue(v, CREDIT_QUEUE);
@@ -1327,6 +1337,10 @@ static int finish_held(struct view *v, int outcome)
 }
 static void output_error(struct view *v, int error, uint32_t field, struct gb_bytes key);
 static void popup_error(struct view *v, int r);
+static bool live_popup_rejected(const struct view *v, int r)
+{
+    return v->popup && v->popup->live_glass && (r == -ENOTSUP || r == -ERANGE);
+}
 static void graphics_lost(void *owner, bool displayed, int error)
 {
     struct view *v = owner;
@@ -1493,6 +1507,10 @@ static int renderer_progress(struct preview *p)
                             decoded, notice.length >= 48 ? gb_get_u32(notice.bytes + 44) : 0);
                     return -EPROTO;
                 }
+                bool cached_sdf = (result.flags & GB_RENDER_GLASS_CACHED_SDF) != 0;
+                if (cached_sdf && (p->operation != SCENE_FRAME || !p->pending_view ||
+                                   !p->pending_view->popup || !p->pending_view->popup->live_glass))
+                    return -EPROTO;
                 p->render_status = result.error;
                 if (result.flags & GB_RENDER_FENCE_ERROR) {
                     if (p->operation != SCENE_FRAME || notice.has_resource)
@@ -1503,6 +1521,7 @@ static int renderer_progress(struct preview *p)
                         return r;
                 }
                 if (!result.error && p->operation == SCENE_FRAME) {
+                    p->pending_view->frame_cached_sdf = cached_sdf;
                     bool requested = p->pending_ime_target.epoch && p->pending_anchor.identity;
                     if (requested != ((result.flags & GB_RENDER_CARET) != 0))
                         return -EPROTO;
@@ -1802,6 +1821,8 @@ static int renderer_progress(struct preview *p)
                         (unsigned long long)v->identity, (unsigned long long)p->pending_revision,
                         outcome);
                 enqueue(v, READY_QUEUE);
+            } else if (live_popup_rejected(v, r)) {
+                popup_error(v, r);
             } else if (v->proposal && r != -ESTALE && r != -ECANCELED)
                 p->reload.error = r;
             else if (r != -ESTALE && r != -ECANCELED) {
@@ -2556,6 +2577,16 @@ static int view_progress(struct preview *p)
                 renderer_failed(p, r);
                 link = &v->next;
                 continue;
+            }
+            if (!r && v->effective.popup_backdrop == GB_POPUP_BACKDROP_LIVE) {
+                r = gb_shell_require(p->shell, GB_SHELL_LIVE_GLASS);
+                if (r == -ENOTSUP) {
+                    gb_diag_error("popup_backdrop=live requires gaybar_live_glass_manager_v2");
+                    gb_diag_tip("run the niri-glass build or use popup_backdrop=compositor for "
+                                "ordinary blur");
+                    if (v->proposal)
+                        output_error(v, r, GB_WIN_GLASS, GB_BYTES_LITERAL("glass"));
+                }
             }
             if (!r && v->config.accepts_input)
                 r = input_start(p, v->config.keyboard_mode != 0 && !v->proposal);
@@ -3443,6 +3474,10 @@ static int start_job(struct preview *p)
                 v->material_wait = false;
                 if (stage < 0) {
                     (void)finish_held(v, stage);
+                    if (live_popup_rejected(v, stage)) {
+                        popup_error(v, stage);
+                        continue;
+                    }
                     if (v->proposal && stage != -ESTALE)
                         output_error(v, stage, GB_WIN_GLASS, GB_BYTES_LITERAL("glass"));
                     else if (stage != -ESTALE)
@@ -3458,7 +3493,9 @@ static int start_job(struct preview *p)
             if (v->proposal)
                 continue;
             int r = finish_held(v, 0);
-            if (r == -EAGAIN)
+            if (live_popup_rejected(v, r))
+                popup_error(v, r);
+            else if (r == -EAGAIN)
                 enqueue(v, CREDIT_QUEUE);
             else if (r == -ESTALE || r == -ECANCELED)
                 enqueue(v, READY_QUEUE);
@@ -3594,6 +3631,7 @@ static int start_job(struct preview *p)
         bool glass_animating = false;
         if (v->config.native_face) {
             place.face.material = v->effective.glass;
+            place.face.delegated = v->popup && v->popup->live_glass;
             place.face.layout = view_material_layout(v);
             place.face.interactive = v->effective.glass_interactive;
             if (place.face.layout)

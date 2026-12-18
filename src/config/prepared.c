@@ -60,7 +60,7 @@ enum {
     RUNTIME_EXT = KEYBOARD + 48,
     HEADER = RUNTIME_EXT + 112,
     MAGIC = 0x31434447,
-    VERSION = 35
+    VERSION = 37
 };
 static const uint32_t widths[SECTIONS] = {1,
                                           1,
@@ -203,6 +203,7 @@ static void pack(unsigned section, uint8_t *out, const void *record)
         COPY(glass_radius);
         COPY(glass_tint_amount);
         COPY(glass_interactive);
+        COPY(popup_backdrop);
         COPY(glass_kind);
         COPY(glass_backdrop);
         COPY(glass_elements);

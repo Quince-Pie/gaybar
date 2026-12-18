@@ -2478,7 +2478,11 @@ static int frame(struct gb_render_service *s, struct scene *scene,
         if (target->face.layout != gb_material_uses_view(target->face.elements) ||
             (gb_material_controls(target->face.elements) && !target->face.interactive))
             return -EINVAL;
-        if (!target->face.crop.rect.x1)
+        /* The scene may retain an idle binding while changing material
+         * ownership. Never give a foreground-only draw a backdrop. */
+        if (target->face.delegated)
+            target->face.backdrop = (struct gb_surface_backdrop){.fd = -1};
+        else if (!target->face.crop.rect.x1)
             target->face.backdrop = scene->backdrop;
     }
     struct gb_render_gpu_origin origin = {};
@@ -2831,6 +2835,8 @@ static int frame(struct gb_render_service *s, struct scene *scene,
         result->flags |= GB_RENDER_HIT_IMAGE;
         result->hit_geometry = a->hit_geometry;
     }
+    if (target->face.delegated && target->face.cached_sdf)
+        result->flags |= GB_RENDER_GLASS_CACHED_SDF;
     scene->device = origin.device;
     scene->device_epoch = origin.device_epoch;
     scene->modifier = origin.modifier;

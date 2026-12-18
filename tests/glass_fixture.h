@@ -170,6 +170,35 @@ static void check_label_lift(const uint8_t *fixed, const uint8_t *lifted, unsign
     CHECK(changed > 8);
 }
 
+// A live popup submits only its foreground. Even with a wallpaper still
+// bound, the empty bridge must be clear, hover must add no client light,
+// and only the pressed label can move. Switching back restores the lens.
+template <class Replay>
+static void check_delegated_popup(gb_surface_face &face, uint64_t owner, const uint8_t *pixels,
+                                  unsigned width, unsigned height, Replay replay)
+{
+    CHECK(face.interactive && face.layout && owner && !face.delegated);
+    size_t bytes = (size_t)width * height * 4;
+    auto bridge = [&] { return pixels[((size_t)(height / 2) * width + 73) * 4 + 3]; };
+    CHECK(bridge() > 64);
+    std::vector<uint8_t> original(pixels, pixels + bytes);
+    face.delegated = true;
+    replay({});
+    CHECK(bridge() == 0);
+    std::vector<uint8_t> ink(pixels, pixels + bytes);
+    float y = (float)height * 0.5f;
+    replay({GB_GLASS_HOVER, 24, y});
+    CHECK(!std::memcmp(ink.data(), pixels, bytes));
+    replay({GB_GLASS_DOWN, 24, y, 24, y, 1, 1, 1, owner});
+    CHECK(bridge() == 0);
+    check_label_lift(ink.data(), pixels, width, height);
+    replay({});
+    CHECK(!std::memcmp(ink.data(), pixels, bytes));
+    face.delegated = false;
+    replay({});
+    CHECK(!std::memcmp(original.data(), pixels, bytes));
+}
+
 static void reference_wallpaper(std::vector<uint8_t> &wall, unsigned w, unsigned h,
                                 unsigned pattern)
 {

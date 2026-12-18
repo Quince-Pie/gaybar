@@ -1,5 +1,6 @@
 #include "include/core/SkRegion.h"
 #include "material/panel.h"
+#include "material/panel_uniforms.h"
 #include "src/core/SkTaskGroup.h"
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +58,8 @@ float near_half(float d) {
     return (d<0.0?-k:k)/unit;
 }
 
+float4 sample_field(float2 p) { return float4(sdf_glass.eval(p)); }
+float4 sample_original(float2 p) { return float4(original.eval(p)); }
 float4 sample_pyramid(float2 uv, float lod);
 
 float4 get_mip_rect(int lv) {
@@ -177,7 +180,7 @@ struct material_pyramid_asset {
 // constants and a bounded tile allowance. The plan retains all samplers.
 struct glass_tile {
     wm_optical_packet optics;
-    float control[14][4], boxes[8][4], shapes[8][4];
+    wm_panel_uniforms uniforms;
     int capacity;
 };
 
@@ -191,10 +194,10 @@ static glass_raster raster_job(const glass_tile &input, const material_pyramid_a
         std::memcpy(job.u_mip_rects, pyr->mip_rects, sizeof(job.u_mip_rects));
     }
     job.sdf_glass.bind(field);
-    std::memcpy(job.u_p, input.control, sizeof(job.u_p));
+    std::memcpy(job.u_p, input.uniforms.control, sizeof(job.u_p));
     std::memcpy(job.u_opt, input.optics.rows, sizeof(job.u_opt));
-    std::memcpy(job.u_elem_box, input.boxes, sizeof(job.u_elem_box));
-    std::memcpy(job.u_elem_shape, input.shapes, sizeof(job.u_elem_shape));
+    std::memcpy(job.u_elem_box, input.uniforms.boxes, sizeof(job.u_elem_box));
+    std::memcpy(job.u_elem_shape, input.uniforms.shapes, sizeof(job.u_elem_shape));
     return job;
 }
 
@@ -245,50 +248,6 @@ static int build_sdf_field(const wm_panel_plan &panel, uint32_t cluster_idx, siz
     return 0;
 }
 
-static void pack_element(const wm_panel_resolved_elem &e, float box[4], float shape[4])
-{
-    box[0] = e.cx;
-    box[1] = e.cy;
-    box[2] = e.hw;
-    box[3] = e.hh;
-    shape[0] = e.corner_radius;
-    shape[1] = e.circular_x;
-    shape[2] = e.circular_y;
-    shape[3] = e.circular_x == 1.f && e.circular_y == 1.f ? 1.f : 0.f;
-}
-
-// The highlight mesh has straight bands and four curved corner patches.
-// Metal rasterizes positions on an eight-bit subpixel grid, but interpolates
-// the original point coordinates. Reconstruct that piecewise affine map
-// once for a single control, reusing otherwise unused inline element slots.
-static void pack_highlight_grid(const wm_panel_resolved_elem &e, float px, float boxes[8][4])
-{
-    auto snap = [](double x) { return std::nearbyint(x * 256.) / 256.; };
-    double radius = e.corner_radius;
-    double extent = (e.circular_x == 1.f && e.circular_y == 1.f) ? radius : radius * 1.528665;
-    for (unsigned axis = 0; axis < 2; ++axis) {
-        double c = axis ? e.cy : e.cx, h = axis ? e.hh : e.hw;
-        double split = std::max(0., h - extent), outer = h + 9. * px;
-        double a = c - outer, b = c - split, d = c + split, f = c + outer;
-        double left = snap(a), lo = snap(b), hi = snap(d), right = snap(f);
-        double l = b - lo, r = d - hi;
-        boxes[1][axis] = (float)lo;
-        boxes[1][axis + 2] = (float)hi;
-        boxes[2][axis] = (float)l;
-        boxes[2][axis + 2] = (float)r;
-        boxes[3][axis] = lo > left ? (float)((l - (a - left)) / (lo - left)) : 0.f;
-        boxes[3][axis + 2] = right > hi ? (float)(((f - right) - r) / (right - hi)) : 0.f;
-        boxes[4][axis] = hi > lo ? (float)((r - l) / (hi - lo)) : 0.f;
-        // The refracting pass extends just one point beyond the shape.
-        double oa = c - (h + px), ob = c + (h + px);
-        double sa = snap(oa), sb = snap(ob);
-        boxes[5][axis] = lo > sa ? (float)((l - (oa - sa)) / (lo - sa)) : 0.f;
-        boxes[5][axis + 2] = sb > hi ? (float)(((ob - sb) - r) / (sb - hi)) : 0.f;
-        boxes[6][axis] = (float)sa;
-        boxes[6][axis + 2] = (float)sb;
-    }
-}
-
 static int material_face_build(const gb_text_geometry &target, const gb_paint_frame *frame,
                                const material_face_plan *old_plan, size_t budget,
                                std::shared_ptr<const material_face_plan> &out,
@@ -307,7 +266,9 @@ static int material_face_build(const gb_text_geometry &target, const gb_paint_fr
         return true;
     };
     const auto &face = target.face;
-    if (!face.material.kind)
+    // A compositor lens needs only the same pressed content transform.
+    // At rest it costs no local lens plan, shader, or backdrop allocation.
+    if (!face.material.kind || (face.delegated && (!face.interactive || !face.feedback.lift)))
         return 0;
     if (budget < sizeof(material_face_plan))
         return -ENOSPC;
@@ -435,6 +396,15 @@ static int material_face_build(const gb_text_geometry &target, const gb_paint_fr
             plan->lift_y = pressed->cy;
             plan->zoom = zoom;
         }
+    }
+
+    if (face.delegated) {
+        if (plan->lifted != UINT32_MAX) {
+            wm_panel_plan_free(&plan->panel);
+            plan->bytes_used = sizeof(material_face_plan);
+            out = std::move(plan);
+        }
+        return 0;
     }
 
     /* Build or reuse the output-aligned wallpaper mip-pyramid when bound. */
@@ -658,65 +628,31 @@ static int material_face_build(const gb_text_geometry &target, const gb_paint_fr
                 return r;
         }
         glass_tile input{};
-        auto &box_arr = input.boxes;
-        auto &shape_arr = input.shapes;
-        uint32_t inline_n = use_tex ? 0u : c.count;
-        for (uint32_t ei = 0; ei < inline_n; ++ei) {
-            pack_element(plan->panel.elems[c.first + ei], box_arr[ei], shape_arr[ei]);
-        }
-
-        if (inline_n == 1)
-            pack_highlight_grid(plan->panel.elems[c.first], px, box_arr);
-        auto &p = input.control;
-        p[13][2] = plan->cached_sdf ? 1.f : 0.f;
-        p[13][3] = target.pixel_height % 2u ? -1.f : 1.f;
-        p[0][0] = pyr ? 1.f : 0.f;
-        p[0][1] = use_tex ? 1.f : 0.f;
-        p[0][2] = (float)inline_n;
-        p[0][3] = pyr && pyr->levels > 0 ? (float)(pyr->levels - 1u) : 0.f;
-        p[1][0] = u.smoothness;
-        p[1][1] = u.ovalization;
-        p[1][2] = (float)backing_scale;
-        p[1][3] = u.highlight_enabled ? 1.f : 0.f;
-
+        wm_panel_light light{hover_here ? hovered : nullptr,
+                             press_here ? pressed : nullptr,
+                             f.press_x,
+                             f.press_y,
+                             f.glow,
+                             f.spread,
+                             longest,
+                             shortest,
+                             zoom,
+                             f.contact == GB_GLASS_DOWN,
+                             controls};
+        wm_panel_pack_uniforms(&input.uniforms, &plan->panel, &c, &light, pyr ? pyr->levels : 0,
+                               plan->cached_sdf);
+        auto &p = input.uniforms.control;
         if (pyr) {
             p[2][0] = pyr->uv_scale[0];
             p[2][1] = pyr->uv_scale[1];
             p[2][2] = pyr->uv_bias[0];
             p[2][3] = pyr->uv_bias[1];
         }
-        p[3][0] = u.edge_spread;
-        p[3][1] = u.edge_amount;
-        p[3][2] = u.edge_bias;
         p[4][0] = (float)draw.field_origin[0];
         p[4][1] = (float)draw.field_origin[1];
         p[4][2] = pyr ? (float)pyr->origin[0] : 0.f;
         p[4][3] = pyr ? (float)pyr->origin[1] : 0.f;
 
-        std::memcpy(p[5], wm_glass_highlight_rows[((plan->panel.kind - 1u) & 2u) != 0u], 3 * 16);
-        if (hover_here) {
-            bool down = f.contact == GB_GLASS_DOWN && pressed == hovered;
-            p[3][3] = u.dark ? 0.08f : (down ? -0.08f : -0.04f);
-            pack_element(*hovered, p[8], p[9]);
-        }
-        // The control mask uses only xyz of its shape. Mark controls
-        // clipped by a separate, stationary lens in the remaining lane.
-        p[9][3] = controls ? 1.f : 0.f;
-        if (press_here && f.glow > 0) {
-            pack_element(*pressed, p[10], p[11]);
-            float wide = longest < 120.f ? 0.75f : std::max(0.f, (160.f - longest) * 0.009375f);
-            float spot = longest < 120.f ? 0.2625f : 0.0375f + wide * 0.95f;
-            // The light is a child of the lifting control. Its center
-            // and radius follow the same transform as the rounded mask.
-            float radius = std::min(80.f, 0.75f * shortest) * px * f.spread * zoom;
-            const auto &e = *pressed;
-            p[12][0] = e.cx + (f.press_x * px - e.cx) * zoom;
-            p[12][1] = e.cy + (f.press_y * px - e.cy) * zoom;
-            p[12][2] = 1.f / std::max(0.0001f, radius);
-            p[12][3] = (101.f / 255.f) * std::round(255.f * spot * f.glow) / 255.f;
-            p[13][0] = std::round(255.f * wide * f.glow) / 255.f;
-            p[13][1] = u.dark ? 1.f : 1.f / 2.4f;
-        }
         size_t available = allowance - draw.bytes;
         size_t area = (size_t)draw.bounds.width() * (size_t)draw.bounds.height();
         if (plan->software) {
@@ -749,8 +685,8 @@ static int material_face_build(const gb_text_geometry &target, const gb_paint_fr
         if (!udata)
             return -ENOMEM;
         auto *ubytes = static_cast<uint8_t *>(udata->writable_data());
-        std::memcpy(ubytes + prog.off_box, box_arr, sizeof(box_arr));
-        std::memcpy(ubytes + prog.off_shape, shape_arr, sizeof(shape_arr));
+        std::memcpy(ubytes + prog.off_box, input.uniforms.boxes, sizeof(input.uniforms.boxes));
+        std::memcpy(ubytes + prog.off_shape, input.uniforms.shapes, sizeof(input.uniforms.shapes));
         if (pyr)
             std::memcpy(ubytes + prog.off_mips, pyr->mip_rects, sizeof(pyr->mip_rects));
         std::memcpy(ubytes + prog.off_p, p, sizeof(p));
