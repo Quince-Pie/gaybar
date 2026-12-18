@@ -1,0 +1,20 @@
+# The pinned upstream Rust/CXX implementation is built hermetically by Cargo.
+# Its one archive contains the generated C++ bridge and CXX runtime exactly once.
+# Other Rust codec integrations need their own complete build before enabling.
+assert(skia_use_fontations)
+assert(!skia_use_rust_png_decode && !skia_use_rust_png_encode &&
+       !skia_use_rust_bmp_decode && !skia_use_rust_ico_decode &&
+       !skia_use_rust_icc && !skia_use_rust_exif &&
+       !skia_use_rust_jpeg_decode && !skia_use_rust_jpeg_encode)
+declare_args() {
+  gaybar_fontations = ""
+}
+assert(gaybar_fontations != "")
+config("fontations_external") {
+  include_dirs = [ "$gaybar_fontations/include" ]
+  libs = [ "$gaybar_fontations/lib/libfontations_ffi.a", "dl", "pthread", "m" ]
+}
+source_set("fontations_ffi") {
+  public = [ "$gaybar_fontations/include/src/ports/fontations/src/ffi.rs.h" ]
+  public_configs = [ ":fontations_external" ]
+}

@@ -1,0 +1,25 @@
+/- kdl-version 2
+
+schema 1
+theme font_size=14 foreground="#161820" background="#00000000"
+
+wallpaper {
+    output "*" interval="0s" {
+        image "assets/glass-backdrop.png" fit=fill crop=center
+    }
+}
+
+view main layout=row {
+    style align=center gap=8 { padding 0 12 }
+    row {
+        style min_width=120 height=32 align=center justify=center glass=capsule { padding 0 12 }
+        text "Workspace" { style text_align=center }
+    }
+    row {
+        style min_width=120 height=32 align=center justify=center glass=capsule { padding 0 12 }
+        text "Dashboard" { style text_align=center }
+    }
+}
+output view=main height=40 color_policy=compositor-default {
+    glass style=regular appearance=light elements=view spacing=40 backdrop=auto tint_amount=0.5 interactive=#true
+}

@@ -1,0 +1,30 @@
+/- kdl-version 2
+
+schema 1
+runtime renderer=auto
+theme font_size=15 foreground="#12141a" background="#00000000" {
+    font_family "Noto Sans" "Noto Color Emoji"
+}
+
+provider cpu module="bundle:modules/cpu.wasm" {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot { config path="/proc/stat" max_bytes="1MiB" }
+        schedule kind=timer { config minimum_period="100ms" }
+    }
+}
+
+view main layout=row {
+    style align=center { padding 0 18 }
+    text {
+        source provider=cpu table=cpu row=0
+        parts {
+            - text="CPU "
+            - column=busy format=percent precision=0 fallback="—"
+        }
+    }
+}
+output view=main height=40 edge=top color_policy=compositor-default {
+    glass style=regular appearance=light radius=auto tint_amount=0.5 interactive=#true
+}

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Build and validate the selected AOT namespace policy and its measured alternatives.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=${REPO_ROOT:-$(cd "$here/../.." && pwd)}
+lib=${BUILD_DIR:-$repo/build/gcc-mold-release}/libgaybar.a
+compiler=${CC:-cc}
+command=${1:-}
+output=${2:-}
+if [[ -z $output || ( $command != build && $command != check && $command != measure ) ]]; then
+    echo "Usage: $0 {build|check|measure} OUTPUT [MATRIX-OPTIONS]" >&2
+    exit 2
+fi
+shift 2
+mkdir -p "$output"
+output=$(cd "$output" && pwd)
+source=${AOT_CACHE_SOURCE:-$repo/src/artifact/cache.c}
+flags=(-std=c23 -D_GNU_SOURCE -UNDEBUG -O2 -g -Wall -Wextra -ffunction-sections -fdata-sections
+       -I"$repo/src" -I"$repo/src/artifact" -isystem "$repo/vendor")
+read -r -a crypto <<<"$(pkg-config --libs libcrypto)"
+build_one() {
+    local variant=$1 src=$2 program=$3 wraps=$4
+    "$compiler" "${flags[@]}" "$src" "$here/$program.c" "-Wl,--gc-sections$wraps" "$lib" "${crypto[@]}" -lm -o "$output/$variant-$program"
+}
+if [[ $command == build ]]; then
+    for variant in candidate baseline coarse keyed threshold direct direct-whole direct-guard direct-readers; do
+        variant_source=$source
+        if [[ $variant != candidate ]]; then
+            variant_source=$output/$variant.c
+            patch "$source" -o "$variant_source" <"$here/alternatives/$variant.patch" >/dev/null
+        fi
+        build_one "$variant" "$variant_source" bench ''
+        build_one "$variant" "$variant_source" race ',--wrap=gb_artifact_verify,--wrap=unlinkat'
+        build_one "$variant" "$variant_source" bytes ',--wrap=fstat,--wrap=fstatat'
+        if [[ $variant != baseline ]]; then
+            build_one "$variant" "$variant_source" swap ',--wrap=fstatat'
+        fi
+        if [[ $variant == candidate || $variant == direct || $variant == direct-whole ]]; then
+            build_one "$variant" "$variant_source" lifetime ',--wrap=flock,--wrap=linkat,--wrap=realloc,--wrap=gb_artifact_verify'
+        fi
+    done
+elif [[ $command == check ]]; then
+    scratch=$(mktemp -d "$output/files.XXXXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+    for variant in candidate baseline coarse keyed threshold direct direct-whole direct-guard direct-readers; do
+        args=()
+        [[ $variant != baseline ]] || args+=(--expect-unsafe)
+        "$output/$variant-race" "$scratch" "${args[@]}"
+        "$output/$variant-bytes" "$scratch" "${args[@]}"
+        if [[ $variant != baseline ]]; then
+            args=()
+            case $variant in keyed|threshold|direct) args=(--expect-stale);; esac
+            "$output/$variant-swap" "$scratch" "${args[@]}"
+        fi
+        if [[ -x $output/$variant-lifetime ]]; then
+            "$output/$variant-lifetime" "$scratch" direct
+        fi
+    done
+elif [[ $command == measure ]]; then
+    "${PYTHON:-python3}" "$here/matrix.py" --bin-dir "$output" "$@"
+fi

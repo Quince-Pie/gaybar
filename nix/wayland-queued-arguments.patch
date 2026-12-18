@@ -1,0 +1,27 @@
+From: Gaybar local dependency qualification
+Subject: client: release queued argument references before clearing destroyed proxies
+
+Each non-null queued object argument acquired one reference. Validation replaces
+an already destroyed object with NULL before listener dispatch; the later closure
+destructor cannot find that reference. Drop it at the point where it is removed.
+Duplicate arguments each own a reference, and the receiver owns its separate
+closure reference, so releasing here also preserves aliasing/liveness.
+
+Reproduced against the locked Wayland 1.26.0 tarball by
+tests/wayland_argument_test.c under LeakSanitizer (192 bytes/two proxies), and by
+interrupting configured-bar startup with queued wl_surface.enter events.
+
+--- a/src/wayland-client.c
++++ b/src/wayland-client.c
+@@ -265,8 +265,10 @@ validate_closure_objects(struct wl_closure *closure)
+ 		case WL_ARG_NEW_ID:
+ 		case WL_ARG_OBJECT:
+ 			proxy = (struct wl_proxy *) closure->args[i].o;
+-			if (proxy && proxy->flags & WL_PROXY_FLAG_DESTROYED)
++			if (proxy && proxy->flags & WL_PROXY_FLAG_DESTROYED) {
+ 				closure->args[i].o = NULL;
++				wl_proxy_unref(proxy);
++			}
+ 			break;
+ 		default:
+ 			break;

@@ -1,0 +1,25 @@
+# Matches Skia 43b55075 MODULE.bazel's direct font bridge dependency pins.
+[package]
+name = "fontations"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "fontations_ffi"
+path = "src/ffi.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+read-fonts = "=0.45.0"
+font-types = "=0.12.6"
+skrifa = "=0.48.0"
+bytemuck = { version = "=1.23.2", features = ["derive"] }
+cxx = "=1.0.168"
+
+[build-dependencies]
+cxx-build = "=1.0.168"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

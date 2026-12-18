@@ -1,0 +1,1020 @@
+diff --git a/src/core/rvvm.c b/src/core/rvvm.c
+index f7fd451..04c9955 100644
+--- a/src/core/rvvm.c
++++ b/src/core/rvvm.c
+@@ -246,6 +246,7 @@ static rvvm_addr_t rvvm_pass_fdt(rvvm_machine_t* machine)
+     if (rvvm_get_opt(machine, RVVM_OPT_FDT_ADDR)) {
+         // API user manually passes FDT
+         return rvvm_get_opt(machine, RVVM_OPT_FDT_ADDR);
++#ifndef GAYBAR_COOPERATIVE
+     } else if (machine->fdt_file) {
+         // Load FDT from file
+         uint32_t size = rvfilesize(machine->fdt_file);
+@@ -255,6 +256,7 @@ static rvvm_addr_t rvvm_pass_fdt(rvvm_machine_t* machine)
+             rvvm_info("Loaded FDT at %#.8llx, size %u", (unsigned long long)machine->mem.addr + off, size);
+             return machine->mem.addr + off;
+         }
++#endif
+     } else {
+         // Generate FDT
+ #if defined(USE_FDT)
+@@ -286,6 +288,7 @@ static void rvvm_reset_machine_state(rvvm_machine_t* machine)
+     }
+ 
+     // Load firmware, kernel, FDT into RAM if needed
++#ifndef GAYBAR_COOPERATIVE
+     bool elf = !rvvm_get_opt(machine, RVVM_OPT_HW_IMITATE);
+     if (machine->fw_file) {
+         bin_objcopy(machine->fw_file, machine->mem.data, machine->mem.size, elf);
+@@ -295,6 +298,7 @@ static void rvvm_reset_machine_state(rvvm_machine_t* machine)
+         size_t kernel_size   = machine->mem.size > kernel_offset ? machine->mem.size - kernel_offset : 0;
+         bin_objcopy(machine->kernel_file, ((uint8_t*)machine->mem.data) + kernel_offset, kernel_size, elf);
+     }
++#endif
+ 
+     // Reset CPUs
+     rvvm_addr_t fdt_addr = rvvm_pass_fdt(machine);
+@@ -322,6 +326,72 @@ static void rvvm_reset_machine_state(rvvm_machine_t* machine)
+     atomic_store_uint32(&machine->power_state, RVVM_POWER_ON);
+ }
+ 
++#ifdef GAYBAR_COOPERATIVE
++// Single-owner Wasm entry points. No native hart or eventloop thread exists.
++bool gb_rvvm_start(rvvm_machine_t* machine)
++{
++    if (!machine || vector_size(machine->harts) != 1) return false;
++    rvvm_reset_machine_state(machine);
++    rvvm_hart_t* vm = vector_at(machine->harts, 0);
++    riscv_hart_prepare(vm);
++    return vm->registers[RISCV_REG_X11] != 0;
++}
++
++uint32_t gb_rvvm_slice(rvvm_machine_t* machine, uint32_t budget)
++{
++    if (!budget || machine->power_state != RVVM_POWER_ON) return 0;
++    rvvm_hart_t* vm = vector_at(machine->harts, 0);
++    vector_foreach (machine->mmio_devs, i) {
++        rvvm_mmio_dev_t* dev = vector_at(machine->mmio_devs, i);
++        if (dev->type && dev->type->update) dev->type->update(dev);
++    }
++    vm->slice_left = budget;
++    riscv_hart_run(vm);
++    return budget - vm->slice_left;
++}
++uint32_t gb_rvvm_power(rvvm_machine_t* machine)
++{
++    return machine->power_state;
++}
++uint64_t gb_rvvm_detail(rvvm_machine_t* machine, uint32_t field)
++{
++    rvvm_hart_t* vm = vector_at(machine->harts, 0);
++    switch (field) {
++        case 0: return vm->registers[RISCV_REG_PC];
++        case 1: return vm->priv_mode;
++        case 2: return vm->csr.ie;
++        case 3: return riscv_interrupts_raised(vm) | vm->csr.ip;
++        case 4: return rvtimer_get(&machine->timer);
++        case 5: return rvtimecmp_get(&vm->mtimecmp);
++        case 6: return rvtimecmp_get(&vm->stimecmp);
++        case 7: return vm->csr.cause[RISCV_PRIV_SUPERVISOR];
++        case 8: return vm->csr.epc[RISCV_PRIV_SUPERVISOR];
++        case 9: return vm->csr.tval[RISCV_PRIV_SUPERVISOR];
++        default: return vm->waiting_for_irq;
++    }
++}
++
++static uint64_t gb_timer_delay(const rvtimecmp_t* cmp)
++{
++    const uint64_t ticks = rvtimecmp_delay(cmp);
++    const uint64_t freq = rvtimer_freq(cmp->timer);
++    const __uint128_t ns = ((__uint128_t)ticks * 1000000000 + freq - 1) / freq;
++    return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
++}
++uint64_t gb_rvvm_wait_ns(rvvm_machine_t* machine)
++{
++    rvvm_hart_t* vm = vector_at(machine->harts, 0);
++    if (!vm->waiting_for_irq || riscv_interrupts_pending(vm)) return 0;
++    uint64_t delay = UINT64_MAX;
++    if ((vm->csr.ie & (1U << RISCV_INTERRUPT_MTIMER)) && rvtimecmp_get(&vm->mtimecmp) != UINT64_MAX)
++        delay = gb_timer_delay(&vm->mtimecmp);
++    if ((vm->csr.ie & (1U << RISCV_INTERRUPT_STIMER)) && rvtimecmp_get(&vm->stimecmp) != UINT64_MAX) {
++        uint64_t stime = gb_timer_delay(&vm->stimecmp);
++        if (stime < delay) delay = stime;
++    }
++    return delay;
++}
++#endif
+ static bool rvvm_eventloop_tick(bool manual)
+ {
+     bool ret = false;
+@@ -950,9 +1020,11 @@ PUBLIC void rvvm_free_machine(rvvm_machine_t* machine)
+         vector_free(machine->msi_targets);
+ 
+         riscv_free_ram(&machine->mem);
++#ifndef GAYBAR_COOPERATIVE
+         rvclose(machine->fw_file);
+         rvclose(machine->kernel_file);
+         rvclose(machine->fdt_file);
++#endif
+ 
+ #if defined(USE_FDT)
+         fdt_node_free(machine->fdt);
+diff --git a/src/core/rvvm.h b/src/core/rvvm.h
+index a18dfda..e9dde99 100644
+--- a/src/core/rvvm.h
++++ b/src/core/rvvm.h
+@@ -195,6 +195,9 @@ typedef struct randomize_layout {
+ 
+ struct align_cacheline rvvm_hart_t {
+     uint32_t running;
++#ifdef GAYBAR_COOPERATIVE
++    uint32_t slice_left;
++#endif
+ 
+     rvvm_uxlen_t registers[RISCV_REGS_MAX];
+ 
+@@ -227,6 +230,9 @@ struct align_cacheline rvvm_hart_t {
+     bool            rv64;
+ 
+     bool        trap;
++#ifdef GAYBAR_COOPERATIVE
++    bool        waiting_for_irq;
++#endif
+     rvvm_addr_t trap_pc;
+ 
+     bool userland;
+diff --git a/src/core/rvvm_blk.c b/src/core/rvvm_blk.c
+index 9085e88..197b5a4 100644
+--- a/src/core/rvvm_blk.c
++++ b/src/core/rvvm_blk.c
+@@ -69,6 +69,10 @@ static bool blk_raw_trim(rvvm_blk_dev_t* blk, uint64_t off, uint64_t size)
+     rvfile_t* file = rvvm_blk_get_data(blk);
+     return rvtrim(file, off, size);
+ }
++static bool blk_raw_sync(rvvm_blk_dev_t* blk)
++{
++    return rvfsync(rvvm_blk_get_data(blk));
++}
+ 
+ static const rvvm_blk_cb_t blk_raw_cb = {
+     .name     = "raw",
+@@ -78,6 +82,7 @@ static const rvvm_blk_cb_t blk_raw_cb = {
+     .set_size = blk_raw_set_size,
+     .read     = blk_raw_read,
+     .write    = blk_raw_write,
++    .sync     = blk_raw_sync,
+     .trim     = blk_raw_trim,
+ };
+ 
+diff --git a/src/core/rvvm_pci.c b/src/core/rvvm_pci.c
+index bc47873..40f983e 100644
+--- a/src/core/rvvm_pci.c
++++ b/src/core/rvvm_pci.c
+@@ -916,6 +916,15 @@ RVVM_PUBLIC void rvvm_pci_set_irq(rvvm_pci_func_t* func, uint32_t vec, bool lvl)
+     }
+ }
+ 
++#ifdef GAYBAR_COOPERATIVE
++// This vector has drained but another vector still owns the shared MSI/INTx level.
++void gb_pci_lower_msix_only(rvvm_pci_func_t* func, uint32_t vec)
++{
++    if (func && (atomic_load_uint32_relax(&func->command) & PCI_CMD_BUS_MASTER))
++        pci_func_set_msix(func, vec, false);
++}
++#endif
++
+ RVVM_PUBLIC void* rvvm_pci_get_dma_ex(rvvm_pci_func_t* func, rvvm_addr_t addr, size_t* size, uint32_t attr)
+ {
+     // TODO: DMA refcounting and attributes
+diff --git a/src/cpu/riscv_hart.c b/src/cpu/riscv_hart.c
+index 48f7ef1..96f0677 100644
+--- a/src/cpu/riscv_hart.c
++++ b/src/cpu/riscv_hart.c
+@@ -415,7 +415,12 @@ static void riscv_handle_irqs(rvvm_hart_t* vm)
+ 
+ void riscv_hart_run(rvvm_hart_t* vm)
+ {
+-#if defined(USE_THREAD_EMU)
++#if defined(GAYBAR_COOPERATIVE)
++    if (!vm->slice_left) return;
++    riscv_hart_check_timer(vm);
++    if (vm->waiting_for_irq && !riscv_interrupts_pending(vm)) return;
++    vm->waiting_for_irq = false;
++#elif defined(USE_THREAD_EMU)
+     rvtimer_t timer = ZERO_INIT;
+     rvtimer_init(&timer, 1000000000ULL);
+ #endif
+@@ -432,7 +437,11 @@ void riscv_hart_run(rvvm_hart_t* vm)
+                 break;
+             }
+             if (events & HART_EVENT_PREEMPT) {
++#ifdef GAYBAR_COOPERATIVE
++                break;
++#else
+                 sleep_ms(atomic_swap_uint32(&vm->preempt_ms, 0));
++#endif
+             }
+         }
+ 
+@@ -444,7 +453,9 @@ void riscv_hart_run(rvvm_hart_t* vm)
+             vm->registers[RISCV_REG_PC] = vm->trap_pc;
+             vm->trap                    = false;
+         }
+-#if defined(USE_THREAD_EMU)
++#if defined(GAYBAR_COOPERATIVE)
++    } while (vm->slice_left && !vm->waiting_for_irq && rvvm_machine_powered(vm->machine));
++#elif defined(USE_THREAD_EMU)
+     } while (rvtimer_get(&timer) < 16666666ULL);
+ #else
+     } while (true);
+diff --git a/src/cpu/riscv_interpreter.h b/src/cpu/riscv_interpreter.h
+index 0e57a16..301f1ee 100644
+--- a/src/cpu/riscv_interpreter.h
++++ b/src/cpu/riscv_interpreter.h
+@@ -36,8 +36,16 @@ TSAN_SUPPRESS void riscv_run_interpreter(rvvm_hart_t* vm)
+     // This is similar to TLB mechanism, but persists in local variables across instructions
+     size_t insn_ptr  = 0;
+     xlen_t insn_page = vm->registers[RISCV_REG_PC] + RISCV_PAGE_SIZE;
++#ifdef GAYBAR_COOPERATIVE
++    uint32_t left = vm->slice_left;
++    if (!left) return;
++#endif
+ 
+     do {
++#ifdef GAYBAR_COOPERATIVE
++        // A faulting instruction fetch also spends one attempt.
++        --left;
++#endif
+         const xlen_t insn_addr = vm->registers[RISCV_REG_PC];
+         if (likely(insn_addr - insn_page <= 0xFFC)) {
+             // Direct instruction fetch by pointer
+@@ -54,7 +62,7 @@ TSAN_SUPPRESS void riscv_run_interpreter(rvvm_hart_t* vm)
+                 insn_page                     = entry->e << RISCV_PAGE_SHIFT;
+             } else {
+                 // Instruction fetch fault happened
+-                return;
++                break;
+             }
+         }
+ 
+@@ -73,7 +81,14 @@ TSAN_SUPPRESS void riscv_run_interpreter(rvvm_hart_t* vm)
+         vm->registers[RISCV_REG_ZERO] = 0;
+ 
+         riscv_emulate_insn(vm, insn);
+-    } while (likely(vm->running));
++    } while (likely(vm->running)
++#ifdef GAYBAR_COOPERATIVE
++             && left
++#endif
++    );
++#ifdef GAYBAR_COOPERATIVE
++    vm->slice_left = left;
++#endif
+ }
+ 
+ #endif
+diff --git a/src/cpu/riscv_priv.c b/src/cpu/riscv_priv.c
+index 9ec62ad..fc51fb2 100644
+--- a/src/cpu/riscv_priv.c
++++ b/src/cpu/riscv_priv.c
+@@ -90,7 +90,13 @@ slow_path void riscv_emulate_opc_system(rvvm_hart_t* vm, const uint32_t insn)
+             // Executing wfi should trap in S-mode when mstatus.TSR is enabled, and in U-mode
+             if (likely(riscv_mstatus_allowed(vm, CSR_STATUS_TW))) {
+                 // Resume execution for locally enabled interrupts pending at any privilege level
+-#if defined(USE_THREAD_EMU)
++#if defined(GAYBAR_COOPERATIVE)
++                riscv_hart_check_timer(vm);
++                if (!riscv_interrupts_pending(vm)) {
++                    vm->waiting_for_irq = true;
++                    riscv_restart_dispatch(vm);
++                }
++#elif defined(USE_THREAD_EMU)
+                 riscv_hart_check_timer(vm);
+                 if (!riscv_interrupts_pending(vm)) {
+                     riscv_hart_pause(vm);
+diff --git a/src/devices/blk/nvme.c b/src/devices/blk/nvme.c
+index a9ea31b..0666b08 100644
+--- a/src/devices/blk/nvme.c
++++ b/src/devices/blk/nvme.c
+@@ -23,6 +23,9 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ #include <util/mem_ops.h>
+ #include <util/threading.h>
+ #include <util/utils.h>
++#ifdef GAYBAR_COOPERATIVE
++#include "nvme_state.h"
++#endif
+ 
+ PUSH_OPTIMIZATION_SIZE
+ 
+@@ -353,6 +356,10 @@ typedef struct {
+     // For submission queue: Completion queue ID
+     // For completion queue: Interrupt configuration
+     uint32_t data;
++#ifdef GAYBAR_COOPERATIVE
++    bool full;
++    bool post_phase;
++#endif
+ } nvme_queue_t;
+ 
+ struct nvme_device {
+@@ -369,6 +376,11 @@ struct nvme_device {
+     nvme_queue_t cq[NVME_IO_QUEUES + NVME_QUEUE_IO];
+ 
+     uint32_t threads;
++    uint32_t writeback;
++    uint32_t queue_counts;
++#ifdef GAYBAR_COOPERATIVE
++    struct workspace_nvme work;
++#endif
+ 
+     // Controller Configuration
+     uint32_t conf;
+@@ -465,6 +477,9 @@ static void nvme_queue_raise_irq(nvme_dev_t* nvme, nvme_queue_t* queue)
+     if (likely(irq_reg & NVME_CQ_FLAGS_IEN)) {
+         uint32_t irq_vec = irq_reg >> 16;
+         if (!(atomic_load_uint32_relax(&nvme->irq_mask) & bit_set32(irq_vec))) {
++#ifdef GAYBAR_COOPERATIVE
++            nvme->work.irq_queues |= 1U << (queue - nvme->cq);
++#endif
+             rvvm_pci_raise_irq(nvme->func, irq_vec);
+         }
+     }
+@@ -473,11 +488,31 @@ static void nvme_queue_raise_irq(nvme_dev_t* nvme, nvme_queue_t* queue)
+ static void nvme_queue_lower_irq(nvme_dev_t* nvme, nvme_queue_t* queue)
+ {
+     uint32_t irq_vec = atomic_load_uint32_relax(&queue->data) >> 16;
++#ifdef GAYBAR_COOPERATIVE
++    uint32_t bit = 1U << (queue - nvme->cq);
++    if (!(nvme->work.irq_queues & bit)) return;
++    nvme->work.irq_queues &= ~bit;
++    uint32_t remaining = nvme->work.irq_queues;
++    if (remaining) {
++        while (remaining) {
++            unsigned qid = (unsigned)__builtin_ctz(remaining);
++            if ((nvme->cq[qid].data >> 16) == irq_vec) return;
++            remaining &= remaining - 1;
++        }
++        extern void gb_pci_lower_msix_only(rvvm_pci_func_t*, uint32_t);
++        gb_pci_lower_msix_only(nvme->func, irq_vec);
++        return;
++    }
++#endif
+     rvvm_pci_lower_irq(nvme->func, irq_vec);
+ }
+ 
+ static void nvme_queue_reset(nvme_queue_t* queue)
+ {
++#ifdef GAYBAR_COOPERATIVE
++    queue->full = false;
++    queue->post_phase = true;
++#endif
+     atomic_store_uint32_relax(&queue->head, 0);
+     atomic_store_uint32_relax(&queue->tail, 0);
+ }
+@@ -496,7 +531,17 @@ static void nvme_check_masked_irqs(nvme_dev_t* nvme, uint32_t mask)
+     for (size_t i = 0; i < STATIC_ARRAY_SIZE(nvme->cq); ++i) {
+         nvme_queue_t* queue = &nvme->cq[i];
+         if (mask & bit_set32(queue->data >> 16)) {
+-            if (atomic_load_uint32_relax(&queue->head) != atomic_load_uint32_relax(&queue->tail)) {
++#ifdef GAYBAR_COOPERATIVE
++            if (nvme->irq_mask & bit_set32(queue->data >> 16)) {
++                nvme_queue_lower_irq(nvme, queue);
++                continue;
++            }
++#endif
++            if (
++#ifdef GAYBAR_COOPERATIVE
++                queue->full ||
++#endif
++                atomic_load_uint32_relax(&queue->head) != atomic_load_uint32_relax(&queue->tail)) {
+                 nvme_queue_raise_irq(nvme, queue);
+             } else {
+                 nvme_queue_lower_irq(nvme, queue);
+@@ -507,11 +552,22 @@ static void nvme_check_masked_irqs(nvme_dev_t* nvme, uint32_t mask)
+ 
+ static void nvme_reset(nvme_dev_t* nvme)
+ {
++#ifdef GAYBAR_COOPERATIVE
++    // A submitted backing operation keeps its ticket until terminal delivery.
++    // Clearing command revokes its DMA and completion-queue authority now.
++    nvme->work.command = 0;
++    nvme->work.ready = 0;
++    nvme->work.disable_cache = nvme->work.shutdown_barrier = false;
++    nvme->work.queued_barrier = false;
++    nvme->work.shutdown_done = nvme->work.fatal = false;
++#endif
+     // Wait for IO workers to halt
+     while (atomic_load_uint32(&nvme->threads)) {
+         rvvm_sched_yield();
+     }
+     // Reset queues
++    atomic_store_uint32(&nvme->writeback, 1);
++    atomic_store_uint32(&nvme->queue_counts, (NVME_IO_QUEUES - 1) * 0x10001U);
+     for (size_t qid = 0; qid < STATIC_ARRAY_SIZE(nvme->sq); ++qid) {
+         nvme_queue_t* queue = &nvme->sq[qid];
+         nvme_queue_reset(queue);
+@@ -529,25 +585,49 @@ static void nvme_reset(nvme_dev_t* nvme)
+     }
+ }
+ 
+-static void nvme_complete_cmd_cs(nvme_dev_t* nvme, nvme_cmd_t* cmd, uint32_t status, uint32_t cs)
++static void nvme_post(nvme_dev_t* nvme, uint32_t cq_id, uint32_t sqhd_sqid, uint32_t cmd_id, uint32_t status, uint32_t cs)
+ {
+-    nvme_queue_t* queue = nvme_get_cq(nvme, cmd->cq_id);
++    nvme_queue_t* queue = nvme_get_cq(nvme, cq_id);
+     if (likely(queue)) {
++#ifdef GAYBAR_COOPERATIVE
++        if (queue->full || !queue->size) {
++            nvme->work.fatal = true;
++            return;
++        }
++        uint32_t phase = queue->post_phase ? NVME_CQE_PB_MASK : 0;
++#endif
+         uint32_t    tail = nvme_queue_enqueue(queue);
+         rvvm_addr_t addr = nvme_queue_addr(queue) + (tail << NVME_CQE_SIZE_SHIFT);
++#ifdef GAYBAR_COOPERATIVE
++        if (addr < nvme_queue_addr(queue)) {
++            nvme->work.fatal = true;
++            return;
++        }
++#endif
+         uint8_t*    cqe  = rvvm_pci_get_dma(nvme->func, addr, NVME_CQE_SIZE);
+         if (likely(cqe)) {
+-            uint32_t cmd_id = read_uint16_le(cmd->sqe + NVME_SQE_CID);
++#ifdef GAYBAR_COOPERATIVE
++            queue->full = queue->tail == queue->head;
++            if (!queue->tail) queue->post_phase = !queue->post_phase;
++#else
+             uint32_t phase  = (~read_uint32_le(cqe + NVME_CQE_CID_PB_SF)) & NVME_CQE_PB_MASK;
++#endif
+             uint32_t cid_ps = cmd_id | phase | (status << NVME_CQE_SF_SHIFT);
+             write_uint32_le(cqe + NVME_CQE_CS, cs);
+-            write_uint32_le(cqe + NVME_CQE_SQHD_SQID, cmd->sqhd_sqid);
++            write_uint32_le(cqe + NVME_CQE_SQHD_SQID, sqhd_sqid);
+             atomic_store_uint32_le(cqe + NVME_CQE_CID_PB_SF, cid_ps);
+             rvvm_pci_end_dma(nvme->func, cqe);
+             nvme_queue_raise_irq(nvme, queue);
+         }
++#ifdef GAYBAR_COOPERATIVE
++        else nvme->work.fatal = true;
++#endif
+     }
+ }
++static void nvme_complete_cmd_cs(nvme_dev_t* nvme, nvme_cmd_t* cmd, uint32_t status, uint32_t cs)
++{
++    nvme_post(nvme, cmd->cq_id, cmd->sqhd_sqid, read_uint16_le(cmd->sqe + NVME_SQE_CID), status, cs);
++}
+ 
+ static inline void nvme_complete_cmd(nvme_dev_t* nvme, nvme_cmd_t* cmd, uint32_t status)
+ {
+@@ -670,6 +750,15 @@ static void nvme_copy_to_prp(nvme_dev_t* nvme, nvme_cmd_t* cmd, const void* data
+     }
+ }
+ 
++static bool nvme_queue_credit(const nvme_queue_t* queues, uint32_t allocated_zero_based)
++{
++    if (allocated_zero_based >= NVME_IO_QUEUES - 1U) return true;
++    uint32_t live = 0;
++    for (size_t i = NVME_QUEUE_IO; i < NVME_QUEUE_IO + NVME_IO_QUEUES; ++i)
++        live += nvme_queue_size(&queues[i]) != 0;
++    return live <= allocated_zero_based;
++}
++
+ static void nvme_create_io_sq(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+ {
+     rvvm_addr_t   sq_addr = nvme_prepare_prp(cmd, 0);
+@@ -685,10 +774,11 @@ static void nvme_create_io_sq(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+     } else if (!sq_size) {
+         // Queue size invalid
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_QUEUE_SIZE);
+-    } else if (!sq_id || !sq || nvme_queue_size(sq)) {
++    } else if (!sq_id || !sq || nvme_queue_size(sq) ||
++               !nvme_queue_credit(nvme->sq, atomic_load_uint32(&nvme->queue_counts) & 0xffff)) {
+         // Submission queue ID invalid or already in use
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_QUEUE_ID);
+-    } else if (!cq || !nvme_queue_size(cq)) {
++    } else if (!cq_id || !cq || !nvme_queue_size(cq)) {
+         // Completion queue invalid
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_CQ);
+     } else {
+@@ -707,10 +797,13 @@ static void nvme_create_io_cq(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+     if (!(cq_flag & NVME_CQ_FLAGS_PC)) {
+         // Non-contiguous queue
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_FIELD);
++    } else if ((cq_flag >> 16) >= NVME_IO_QUEUES) {
++        nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_IRQ_VEC);
+     } else if (!cq_size) {
+         // Queue size invalid
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_QUEUE_SIZE);
+-    } else if (!cq_id || !cq || nvme_queue_size(cq)) {
++    } else if (!cq_id || !cq || nvme_queue_size(cq) ||
++               !nvme_queue_credit(nvme->cq, atomic_load_uint32(&nvme->queue_counts) >> 16)) {
+         // Completion queue ID invalid or already in use
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_QUEUE_ID);
+     } else {
+@@ -724,13 +817,27 @@ static void nvme_delete_io_queue(nvme_dev_t* nvme, nvme_cmd_t* cmd, bool is_cq)
+ {
+     size_t        queue_id = read_uint16_le(cmd->sqe + NVME_SQE_CDW10);
+     nvme_queue_t* queue    = is_cq ? nvme_get_cq(nvme, queue_id) : nvme_get_sq(nvme, queue_id);
+-    if (!queue_id || !queue) {
++    if (!queue_id || !queue || !nvme_queue_size(queue)) {
+         // Queue ID invalid
+         nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_QUEUE_ID);
+     } else {
+         if (is_cq) {
++            for (size_t i = NVME_QUEUE_IO; i < STATIC_ARRAY_SIZE(nvme->sq); ++i) {
++                if (nvme_queue_size(&nvme->sq[i]) && nvme->sq[i].data == queue_id) {
++                    nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_QUEUE_DEL);
++                    return;
++                }
++            }
+             nvme_queue_lower_irq(nvme, queue);
+         }
++#ifdef GAYBAR_COOPERATIVE
++        else {
++            nvme->work.ready &= ~(1U << queue_id);
++            if (nvme->work.command && (nvme->work.sqhd_sqid >> 16) == queue_id) {
++                nvme->work.command = 0;
++            }
++        }
++#endif
+         nvme_queue_setup(queue, 0, 0, 0);
+         nvme_complete_cmd(nvme, cmd, NVME_SC_SUCCESS);
+     }
+@@ -768,7 +875,11 @@ static void nvme_identify(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+     switch (idt) {
+         case NVME_CNS_NAMESPACE: {
+             // Namespace usage
++#ifdef GAYBAR_COOPERATIVE
++            uint64_t lbas = nvme->work.capacity >> NVME_LBA_SHIFT;
++#else
+             uint64_t lbas = rvvm_blk_get_size(nvme->blk) >> NVME_LBA_SHIFT;
++#endif
+             write_uint64_le(&buf[0], lbas);
+             write_uint64_le(&buf[8], lbas);
+             write_uint64_le(&buf[16], lbas);
+@@ -792,8 +903,7 @@ static void nvme_identify(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+             buf[513] = 0x44; // Completion Queue Max/Cur Entry Size
+             buf[516] = 0x01; // Number of Namespaces
+             buf[520] = 0x04; // Supports Dataset Management (TRIM)
+-            buf[526] = 0x07; // Atomic Write Unit Normal: 4kb
+-            buf[528] = 0x07; // Atomic Write Unit Power Fail: 4kb
++            buf[525] = 0x01; // Volatile write cache present
+ 
+             // NVMe Qualified Name (Includes serial to distinguish targets)
+             size_t nqn_off = rvvm_strlcpy((char*)&buf[768], "nqn.2022-04.lekkit:nvme:", 256);
+@@ -828,8 +938,27 @@ static void nvme_handle_feature(nvme_dev_t* nvme, nvme_cmd_t* cmd, bool set)
+             feature_val = 0x07;
+             break;
+         case NVME_FEAT_NUM_QUEUES:
+-            feature_val = (NVME_IO_QUEUES - 1) | ((NVME_IO_QUEUES - 1) << 16);
+-            break;
++            if (set) {
++                uint32_t requested = read_uint32_le(cmd->sqe + NVME_SQE_CDW11);
++                uint32_t sq = requested & 0xffff, cq = requested >> 16;
++                if (sq == 0xffff || cq == 0xffff) {
++                    nvme_complete_cmd(nvme, cmd, NVME_SC_BAD_FIELD);
++                    return;
++                }
++                for (size_t i = NVME_QUEUE_IO; i < STATIC_ARRAY_SIZE(nvme->sq); ++i) {
++                    if (nvme_queue_size(&nvme->sq[i]) || nvme_queue_size(&nvme->cq[i])) {
++                        nvme_complete_cmd(nvme, cmd, NVME_SC_SEQUENCE_ERR);
++                        return;
++                    }
++                }
++                feature_val = EVAL_MIN(sq, NVME_IO_QUEUES - 1U) |
++                              (EVAL_MIN(cq, NVME_IO_QUEUES - 1U) << 16);
++                atomic_store_uint32(&nvme->queue_counts, feature_val);
++            } else {
++                feature_val = atomic_load_uint32(&nvme->queue_counts);
++            }
++            nvme_complete_cmd_cs(nvme, cmd, NVME_SC_SUCCESS, feature_val);
++            return;
+         case NVME_FEAT_TEMP_THRESH:
+             if (set) {
+                 atomic_store_uint32_relax(&nvme->temp_thresh, read_uint32_le(&cmd->sqe[NVME_SQE_CDW11]));
+@@ -837,9 +966,20 @@ static void nvme_handle_feature(nvme_dev_t* nvme, nvme_cmd_t* cmd, bool set)
+                 feature_val = atomic_load_uint32_relax(&nvme->temp_thresh);
+             }
+             break;
++        case NVME_FEAT_VOLATILE_WC:
++            if (set) {
++                uint32_t enabled = read_uint32_le(&cmd->sqe[NVME_SQE_CDW11]) & 1;
++                atomic_store_uint32(&nvme->writeback, enabled);
++                if (!enabled && !rvvm_blk_sync(nvme->blk)) {
++                    nvme_complete_cmd(nvme, cmd, NVME_SC_DATA_ERR);
++                    return;
++                }
++            } else {
++                feature_val = atomic_load_uint32(&nvme->writeback);
++            }
++            break;
+         case NVME_FEAT_POWER_MGMT:
+         case NVME_FEAT_ERROR_RECOVER:
+-        case NVME_FEAT_VOLATILE_WC:
+         case NVME_FEAT_IRQ_COALESCE:
+         case NVME_FEAT_IRQ_VECTOR:
+         case NVME_FEAT_WR_ATOMIC:
+@@ -883,8 +1023,7 @@ static void nvme_admin_cmd(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+             return;
+         case NVME_ADM_SET_FEATURE:
+         case NVME_ADM_GET_FEATURE:
+-            nvme_handle_feature(nvme, cmd, opcode == NVME_ADM_DELETE_IO_CQ);
+-            return;
++            nvme_handle_feature(nvme, cmd, opcode == NVME_ADM_SET_FEATURE);
+             return;
+         case NVME_ADM_ASYNC_EVENT_REQ:
+             // Nothing ever happens
+@@ -896,14 +1035,23 @@ static void nvme_admin_cmd(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+     }
+ }
+ 
++#ifdef GAYBAR_COOPERATIVE
++#include "nvme_async.h"
++#else
+ static void nvme_io_cmd(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+ {
+     uint8_t opcode = cmd->sqe[NVME_SQE_CDW0];
+     switch (opcode) {
+         case NVME_IO_READ:
+         case NVME_IO_WRITE: {
+-            uint64_t pos = read_uint64_le(cmd->sqe + NVME_SQE_CDW10) << NVME_LBA_SHIFT;
++            uint64_t lba = read_uint64_le(cmd->sqe + NVME_SQE_CDW10);
+             size_t   nlb = read_uint16_le(cmd->sqe + NVME_SQE_CDW12);
++            uint64_t sectors = rvvm_blk_get_size(nvme->blk) >> NVME_LBA_SHIFT;
++            if (lba >= sectors || nlb + 1 > sectors - lba) {
++                nvme_complete_cmd(nvme, cmd, NVME_SC_DATA_ERR);
++                return;
++            }
++            uint64_t pos = lba << NVME_LBA_SHIFT;
+             nvme_prepare_prp(cmd, (nlb + 1) << NVME_LBA_SHIFT);
+             while (nvme_prp_avail(cmd)) {
+                 size_t size = 0, tmp = 0;
+@@ -916,32 +1064,60 @@ static void nvme_io_cmd(nvme_dev_t* nvme, nvme_cmd_t* cmd)
+                     }
+                     rvvm_pci_end_dma(nvme->func, buffer);
+                 }
+-                if (tmp != size) {
++                if (!buffer || !size || tmp != size) {
+                     nvme_complete_cmd(nvme, cmd, NVME_SC_DATA_ERR);
+                     return;
+                 }
+                 pos += size;
+             }
++            if (opcode == NVME_IO_WRITE && (!atomic_load_uint32(&nvme->writeback) ||
++                (read_uint32_le(cmd->sqe + NVME_SQE_CDW12) & (1U << 30))) &&
++                !rvvm_blk_sync(nvme->blk)) {
++                nvme_complete_cmd(nvme, cmd, NVME_SC_DATA_ERR);
++                return;
++            }
+             nvme_complete_cmd(nvme, cmd, NVME_SC_SUCCESS);
+             break;
+         }
+         case NVME_IO_FLUSH:
+-            rvvm_blk_sync(nvme->blk);
+-            nvme_complete_cmd(nvme, cmd, NVME_SC_SUCCESS);
++            nvme_complete_cmd(nvme, cmd, rvvm_blk_sync(nvme->blk) ? NVME_SC_SUCCESS : NVME_SC_DATA_ERR);
+             break;
+         case NVME_IO_DTSM:
+             if (cmd->sqe[NVME_SQE_CDW11] & 0x4) {
+                 // Deallocate (TRIM)
++                uint8_t descriptor[16];
++                size_t used = 0;
+                 size_t nr = cmd->sqe[NVME_SQE_CDW10];
+                 nvme_prepare_prp(cmd, (nr + 1) << 4);
+                 while (nvme_prp_avail(cmd)) {
+                     size_t   size   = 0;
+                     uint8_t* buffer = nvme_get_prp_region(nvme, cmd, &size);
+-                    if (buffer) {
+-                        for (size_t i = 0; i < size; i += 16) {
+-                            uint64_t trim_lba = read_uint32_le(buffer + i + 4);
+-                            uint64_t trim_pos = read_uint64_le(buffer + i + 8) << NVME_LBA_SHIFT;
+-                            rvvm_blk_trim(nvme->blk, trim_pos, trim_lba << NVME_LBA_SHIFT);
++                    if (!buffer || !size) {
++                        nvme_complete_cmd(nvme, cmd, NVME_SC_DATA_ERR);
++                        return;
++                    } else {
++                        for (size_t i = 0; i < size;) {
++                            const uint8_t* range = buffer + i;
++                            if (!used && size - i >= sizeof(descriptor)) {
++                                i += sizeof(descriptor);
++                            } else {
++                                size_t n = EVAL_MIN(size - i, sizeof(descriptor) - used);
++                                memcpy(descriptor + used, range, n);
++                                used += n;
++                                i += n;
++                                if (used < sizeof(descriptor)) continue;
++                                range = descriptor;
++                                used = 0;
++                            }
++                            uint64_t trim_lba = read_uint32_le(range + 4);
++                            uint64_t first = read_uint64_le(range + 8);
++                            uint64_t sectors = rvvm_blk_get_size(nvme->blk) >> NVME_LBA_SHIFT;
++                            if (trim_lba && (first >= sectors || trim_lba > sectors - first ||
++                                !rvvm_blk_trim(nvme->blk, first << NVME_LBA_SHIFT, trim_lba << NVME_LBA_SHIFT))) {
++                                rvvm_pci_end_dma(nvme->func, buffer);
++                                nvme_complete_cmd(nvme, cmd, NVME_SC_DATA_ERR);
++                                return;
++                            }
+                         }
+                         rvvm_pci_end_dma(nvme->func, buffer);
+                     }
+@@ -1004,6 +1180,7 @@ static void nvme_drain_sq(nvme_dev_t* nvme, size_t sq_id)
+     }
+ }
+ 
++#endif
+ static void nvme_doorbell(nvme_dev_t* nvme, uint32_t doorbell, uint16_t val)
+ {
+     uint32_t queue_id = doorbell >> 1;
+@@ -1011,6 +1188,13 @@ static void nvme_doorbell(nvme_dev_t* nvme, uint32_t doorbell, uint16_t val)
+         // Update completion queue head
+         nvme_queue_t* cq = nvme_get_cq(nvme, queue_id);
+         if (likely(cq)) {
++#ifdef GAYBAR_COOPERATIVE
++            if (!cq->size || val > cq->size) return;
++            uint32_t posted = cq->tail >= cq->head ? cq->tail - cq->head : cq->size + 1 - (cq->head - cq->tail);
++            uint32_t consumed = val >= cq->head ? val - cq->head : cq->size + 1 - (cq->head - val);
++            if (!cq->full && consumed > posted) return;
++            cq->full = false;
++#endif
+             atomic_store_uint32_relax(&cq->head, val);
+             if (atomic_load_uint32_relax(&cq->tail) == val) {
+                 nvme_queue_lower_irq(nvme, cq);
+@@ -1020,8 +1204,16 @@ static void nvme_doorbell(nvme_dev_t* nvme, uint32_t doorbell, uint16_t val)
+         // Update submission queue tail
+         nvme_queue_t* sq = nvme_get_sq(nvme, queue_id);
+         if (likely(sq)) {
++#ifdef GAYBAR_COOPERATIVE
++            if (!(nvme->conf & NVME_CC_EN) || (nvme->conf & NVME_CC_SHN) ||
++                !sq->size || val > sq->size) return;
++            sq->tail = val;
++            if (sq->head != val) nvme->work.ready |= 1U << queue_id;
++            else nvme->work.ready &= ~(1U << queue_id);
++#else
+             atomic_store_uint32_relax(&sq->tail, val);
+             nvme_drain_sq(nvme, queue_id);
++#endif
+         }
+     }
+ }
+@@ -1056,10 +1248,15 @@ static void nvme_pci_read(rvvm_reg_dev_t* dev, void* data, size_t size, size_t o
+             // CC.EN  -> CSTS.EN
+             // CC.SHN -> CSTS.SHST
+             val = (conf & NVME_CSTS_RDY);
++#ifdef GAYBAR_COOPERATIVE
++            if (nvme->work.fatal) val |= 2;
++            if (conf & NVME_CC_SHN) val |= nvme->work.shutdown_done ? NVME_CSTS_SHST : 4;
++#else
+             if (conf & NVME_CC_SHN) {
+                 // CC.SHN -> CSTS.SHST
+                 val |= NVME_CSTS_SHST;
+             }
++#endif
+             break;
+         }
+         case NVME_REG_AQA:
+@@ -1083,6 +1280,22 @@ static void nvme_pci_read(rvvm_reg_dev_t* dev, void* data, size_t size, size_t o
+     write_uint32_le(data, val);
+ }
+ 
++static void nvme_configure(nvme_dev_t* nvme, uint32_t val)
++{
++    atomic_store_uint32_relax(&nvme->conf, val);
++#ifdef GAYBAR_COOPERATIVE
++    if (!(val & NVME_CC_EN) || (val & NVME_CC_SHN) == 0x8000) {
++        nvme_reset(nvme);
++        nvme->work.shutdown_done = (val & NVME_CC_SHN) != 0;
++    }
++#else
++    if ((val & NVME_CC_SHN) || !(val & NVME_CC_EN)) {
++        // Shutdown the controller
++        nvme_reset(nvme);
++    }
++#endif
++}
++
+ static void nvme_pci_write(rvvm_reg_dev_t* dev, const void* data, size_t size, size_t off)
+ {
+     nvme_dev_t* nvme = rvvm_region_data(dev);
+@@ -1105,11 +1318,7 @@ static void nvme_pci_write(rvvm_reg_dev_t* dev, const void* data, size_t size, s
+             nvme_check_masked_irqs(nvme, val);
+             break;
+         case NVME_REG_CC:
+-            atomic_store_uint32_relax(&nvme->conf, val);
+-            if ((val & NVME_CC_SHN) || !(val & NVME_CC_EN)) {
+-                // Shutdown the controller
+-                nvme_reset(nvme);
+-            }
++            nvme_configure(nvme, val);
+             break;
+         case NVME_REG_AQA:
+             atomic_store_uint32_relax(&nvme->sq[NVME_QUEUE_ADMIN].size, bit_cut(val, 0, 12));
+@@ -1183,14 +1392,20 @@ static rvvm_reg_type_t nvme_type = {
+     .max_size = 4,
+ };
+ 
+-RVVM_PUBLIC rvvm_pci_func_t* rvvm_nvme_init(rvvm_machine_t* machine, rvvm_blk_dev_t* blk, rvvm_pci_addr_t addr)
++static nvme_dev_t* nvme_create(rvvm_machine_t* machine, rvvm_blk_dev_t* blk, rvvm_pci_addr_t addr)
+ {
+     nvme_dev_t* nvme = safe_new_obj(nvme_dev_t);
++    nvme->writeback = 1;
++    nvme->queue_counts = (NVME_IO_QUEUES - 1) * 0x10001U;
++    nvme_queue_reset(&nvme->cq[NVME_QUEUE_ADMIN]);
+ 
+     // Enable IEN on Admin Completion Queue
+     nvme->cq[NVME_QUEUE_ADMIN].data = NVME_CQ_FLAGS_IEN;
+ 
+     nvme->blk = blk;
++#ifdef GAYBAR_COOPERATIVE
++    nvme->work.capacity = rvvm_blk_get_size(blk);
++#endif
+     rvvm_randomserial(nvme->serial, sizeof(nvme->serial));
+ 
+     rvvm_reg_desc_t nvme_mmio = {
+@@ -1214,7 +1429,26 @@ RVVM_PUBLIC rvvm_pci_func_t* rvvm_nvme_init(rvvm_machine_t* machine, rvvm_blk_de
+         // Successfully plugged in
+         nvme->func = func;
+     }
+-    return func;
++    return func ? nvme : NULL;
+ }
+ 
++RVVM_PUBLIC rvvm_pci_func_t* rvvm_nvme_init(rvvm_machine_t* machine, rvvm_blk_dev_t* blk, rvvm_pci_addr_t addr)
++{
++    nvme_dev_t* nvme = nvme_create(machine, blk, addr);
++    return nvme ? nvme->func : NULL;
++}
++#ifdef GAYBAR_COOPERATIVE
++nvme_dev_t* gb_nvme_create(rvvm_machine_t* machine, uint64_t capacity, rvvm_pci_addr_t addr)
++{
++    if (!capacity || capacity % NVME_LBA_SIZE) return NULL;
++    nvme_dev_t* nvme = nvme_create(machine, NULL, addr);
++    if (nvme) nvme->work.capacity = capacity;
++    return nvme;
++}
++#endif
++
++#ifdef GAYBAR_NVME_CHECKS
++#include "nvme_checks.h"
++#endif
++
+ POP_OPTIMIZATION_SIZE
+diff --git a/src/util/blk_io.c b/src/util/blk_io.c
+index 4e27552..4a0bf1c 100644
+--- a/src/util/blk_io.c
++++ b/src/util/blk_io.c
+@@ -135,6 +135,9 @@ static bool rvfile_win32_has_threaded_io(void)
+ 
+ // Standard C stdio file implementation using a lock around fseek()+fread() / fseek()+fwrite()
+ #include <stdio.h> // For fopen(), setvbuf(), fseek(), ftell(), fread(), fwrite(), fflush(), fileno()
++#if defined(GAYBAR_COOPERATIVE) && defined(__wasi__)
++#include <unistd.h>
++#endif
+ 
+ #if defined(HOST_TARGET_WIN32)
+ #include <io.h>      // For _get_osfhandle()
+@@ -715,6 +718,9 @@ bool rvfsync(rvfile_t* file)
+ #else
+         scoped_spin_lock_slow (&file->lock) {
+             ret = !fflush(file->fp);
++#if defined(GAYBAR_COOPERATIVE) && defined(__wasi__)
++            if (ret) ret = !fsync(fileno(file->fp));
++#endif
+         }
+ #endif
+     }
+diff --git a/src/util/rcu_lib.c b/src/util/rcu_lib.c
+index 0d3ae54..25ba404 100644
+--- a/src/util/rcu_lib.c
++++ b/src/util/rcu_lib.c
+@@ -28,7 +28,7 @@ uint32_t rcu_internal_writer_gen = 1;
+ 
+ uint32_t rcu_has_remote_barriers = 0;
+ 
+-static spinlock_t rcu_global_lock = {0};
++static spinlock_t rcu_global_lock;
+ 
+ static vector_t(uint32_t*) rcu_readers_list = {0};
+ 
+diff --git a/src/util/rvtimer.c b/src/util/rvtimer.c
+index 07589f7..c634b7f 100644
+--- a/src/util/rvtimer.c
++++ b/src/util/rvtimer.c
+@@ -95,7 +95,10 @@ static uint64_t mach_clk_freq = 0;
+ 
+ uint64_t rvtimer_clocksource(uint64_t freq)
+ {
+-#if defined(HOST_TARGET_WIN32)
++#ifdef GAYBAR_COOPERATIVE
++    extern uint64_t gb_rvvm_now_ns;
++    return rvtimer_convert_freq(gb_rvvm_now_ns, 1000000000ULL, freq);
++#elif defined(HOST_TARGET_WIN32)
+     // Read the latest cached timer value from userspace
+     uint64_t qpc_val = atomic_load_uint64_relax(&qpc_last);
+ 
+@@ -198,7 +201,10 @@ uint64_t rvtimer_clocksource(uint64_t freq)
+ 
+ uint64_t rvtimer_unixtime(void)
+ {
+-#if defined(HOST_TARGET_WINNT)
++#if defined(GAYBAR_COOPERATIVE)
++    extern uint64_t gb_rvvm_rtc_seconds(void);
++    return gb_rvvm_rtc_seconds();
++#elif defined(HOST_TARGET_WINNT)
+     SYSTEMTIME st = ZERO_INIT;
+     FILETIME   ft = ZERO_INIT;
+     GetSystemTime(&st);
+diff --git a/src/util/utils.c b/src/util/utils.c
+index 5791b71..467f548 100644
+--- a/src/util/utils.c
++++ b/src/util/utils.c
+@@ -469,6 +469,11 @@ static uint64_t rvvm_rng_seed = 0;
+ 
+ void rvvm_randombytes(void* buffer, size_t size)
+ {
++#ifdef GAYBAR_COOPERATIVE
++    extern void gb_rvvm_entropy(void*, size_t);
++    gb_rvvm_entropy(buffer, size);
++    return;
++#endif
+     // Xorshift RNG seeded by precise timer
+     uint64_t seed  = atomic_load_uint64_relax(&rvvm_rng_seed);
+     uint8_t* dest  = buffer;
+@@ -674,9 +679,11 @@ bool rvvm_load_config(const char* path)
+ const char* rvvm_next_arg(const char** val, int* iter)
+ {
+     int i = *iter;
++#ifndef GAYBAR_COOPERATIVE
+     if (argc_internal < 2) {
+         DO_ONCE(rvvm_load_config("rvvm.cfg"));
+     }
++#endif
+     if (val) {
+         *val = NULL;
+     }
+@@ -775,8 +782,12 @@ void rvvm_set_loglevel(int loglevel)
+ 
+ static bool log_has_colors(void)
+ {
++#ifdef GAYBAR_COOPERATIVE
++    return false;
++#else
+     // TERM is set on any POSIX, WT_SESSION is set by Windows Terminal
+     return !!getenv("TERM") || !!getenv("WT_SESSION");
++#endif
+ }
+ 
+ static void log_print(const char* prefix, const char* fmt, const void* argv)
+@@ -791,7 +802,12 @@ static void log_print(const char* prefix, const char* fmt, const void* argv)
+         }
+     }
+     rvvm_strlcpy(buffer + pos, log_has_colors() ? "\033[0m\n" : "\n", sizeof(buffer) - pos);
++#ifdef GAYBAR_COOPERATIVE
++    extern void gb_rvvm_log(const char*, size_t);
++    gb_rvvm_log(buffer, rvvm_strlen(buffer));
++#else
+     fputs(buffer, stderr);
++#endif
+ }
+ 
+ #if defined(USE_DEBUG)
+@@ -845,7 +861,11 @@ PRINT_FORMAT void rvvm_fatal(const char* format_str, ...)
+     log_print(log_has_colors() ? "\033[31;1mFATAL\033[0;1m: " : "FATAL: ", format_str, &args);
+     va_end(args);
+     stacktrace_print();
++#ifdef GAYBAR_COOPERATIVE
++    __builtin_trap();
++#else
+     abort();
++#endif
+     // cppcheck-suppress unreachableCode
+     must_never_reach();
+ }
+diff --git a/src/util/vma_ops.c b/src/util/vma_ops.c
+index 9e43cc9..23d7c18 100644
+--- a/src/util/vma_ops.c
++++ b/src/util/vma_ops.c
+@@ -186,7 +186,9 @@ static inline int vma_native_prot(uint32_t flags)
+ 
+ #else
+ 
++#ifndef GAYBAR_COOPERATIVE
+ #pragma message("Falling back to dummy VMA implementation")
++#endif
+ 
+ #endif
+ 
+@@ -460,7 +462,12 @@ static void* vma_mmap_aligned_internal(void* addr, size_t size, uint32_t flags,
+     UNUSED(addr);
+     UNUSED(offset);
+     if (!(flags & (VMA_SHARED | VMA_EXEC | VMA_FIXED)) && !file) {
++#ifdef GAYBAR_COOPERATIVE
++        ret = aligned_alloc(vma_page_size(), size);
++        if (ret) memset(ret, 0, size);
++#else
+         ret = calloc(size, 1);
++#endif
+     }
+ #endif
+     return ret;

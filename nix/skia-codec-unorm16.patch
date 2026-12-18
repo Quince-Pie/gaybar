@@ -1,0 +1,100 @@
+--- a/src/codec/SkCodec.cpp
++++ b/src/codec/SkCodec.cpp
+@@ -8,2 +8,3 @@
+ #include "include/codec/SkCodec.h"
++#include "include/codec/SkEncodedImageFormat.h"
+ 
+@@ -295,6 +295,10 @@
+     }
+ 
+     switch (dst.colorType()) {
++        case kR16G16B16A16_unorm_SkColorType:
++            return this->getEncodedFormat() == SkEncodedImageFormat::kPNG ||
++                   this->getEncodedFormat() == SkEncodedImageFormat::kJPEG ||
++                   this->getEncodedFormat() == SkEncodedImageFormat::kWEBP;
+         case kRGBA_8888_SkColorType:
+         case kBGRA_8888_SkColorType:
+         case kRGBA_F16_SkColorType:
+@@ -815,6 +819,9 @@
+             }
+             *outFormat = skcms_PixelFormat_BGR_565;
+             break;
++        case kR16G16B16A16_unorm_SkColorType:
++            *outFormat = skcms_PixelFormat_RGBA_16161616LE;
++            break;
+         case kRGBA_F16_SkColorType:
+             *outFormat = skcms_PixelFormat_RGBA_hhhh;
+             break;
+@@ -838,7 +845,8 @@
+     fXformTime = kNo_XformTime;
+     bool needsColorXform = false;
+     if (this->usesColorXform()) {
+-        if (kRGBA_F16_SkColorType == dstInfo.colorType() ||
++        if (kR16G16B16A16_unorm_SkColorType == dstInfo.colorType() ||
++            kRGBA_F16_SkColorType == dstInfo.colorType() ||
+                 kRGBA_1010102_SkColorType == dstInfo.colorType() ||
+                 kBGR_101010x_XR_SkColorType == dstInfo.colorType()) {
+             needsColorXform = true;
+@@ -870,6 +878,7 @@
+     if (needsColorXform) {
+         fXformTime = SkEncodedInfo::kPalette_Color != fEncodedInfo.color()
+                           || kRGBA_F16_SkColorType == dstInfo.colorType()
++                          || kR16G16B16A16_unorm_SkColorType == dstInfo.colorType()
+                 ? kDecodeRow_XformTime : kPalette_XformTime;
+         if (!SkCodecPriv::SelectXformFormat(
+                     dstInfo.colorType(), fXformTime == kPalette_XformTime, &fDstXformFormat)) {
+--- a/src/codec/SkJpegCodec.cpp
++++ b/src/codec/SkJpegCodec.cpp
+@@ -340,6 +340,7 @@
+             break;
+         case kBGRA_10101010_XR_SkColorType:
+         case kBGR_101010x_XR_SkColorType:
++        case kR16G16B16A16_unorm_SkColorType:
+         case kRGBA_F16_SkColorType:
+             SkASSERT(needsColorXform);
+             fDecoderMgr->dinfo()->out_color_space = JCS_EXT_RGBA;
+--- a/src/codec/SkPngCodec.cpp
++++ b/src/codec/SkPngCodec.cpp
+@@ -310,7 +310,19 @@
+         png_structp png_ptr, png_infop info_ptr) {
+ 
+ #if (PNG_LIBPNG_VER_MAJOR > 1) || (PNG_LIBPNG_VER_MAJOR == 1 && PNG_LIBPNG_VER_MINOR >= 6)
+-    // First check for an ICC profile
++    // A recognized full-range RGB cICP description takes precedence over
++    // iCCP, sRGB and gAMA/cHRM in PNG Third Edition.
++    png_byte primaries, transfer, matrix, range;
++    if (png_get_cICP(png_ptr, info_ptr, &primaries, &transfer, &matrix, &range) &&
++        matrix == 0 && range == 1) {
++        auto space = SkColorSpace::MakeCICP(static_cast<SkNamedPrimaries::CicpId>(primaries),
++                                            static_cast<SkNamedTransferFn::CicpId>(transfer));
++        if (space) {
++            return SkCodecs::ColorProfile::Make(std::move(space));
++        }
++    }
++
++    // Check the next supported profile.
+     png_bytep profile;
+     png_uint_32 length;
+     // The below variables are unused, however, we need to pass them in anyway or
+--- a/src/codec/SkPngCodec.cpp
++++ b/src/codec/SkPngCodec.cpp
+@@ -778,12 +778,13 @@
+     png_get_IHDR(fPng_ptr, fInfo_ptr, &origWidth, &origHeight, &bitDepth,
+                  &encodedColorType, nullptr, nullptr, nullptr);
+ 
+-    // TODO(https://crbug.com/359245096): Should we support 16-bits of precision
+-    // for gray images?
+-    if (bitDepth == 16 && (PNG_COLOR_TYPE_GRAY == encodedColorType ||
+-                           PNG_COLOR_TYPE_GRAY_ALPHA == encodedColorType)) {
+-        bitDepth = 8;
+-        png_set_strip_16(fPng_ptr);
++    // Preserve all sixteen gray bits through the RGB row transforms,
++    // including alpha and tRNS matching performed by libpng.
++    if (bitDepth == 16 && (encodedColorType == PNG_COLOR_TYPE_GRAY ||
++                           encodedColorType == PNG_COLOR_TYPE_GRAY_ALPHA)) {
++        png_set_gray_to_rgb(fPng_ptr);
++        encodedColorType = encodedColorType == PNG_COLOR_TYPE_GRAY ?
++                PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGB_ALPHA;
+     }
+ 
+     // Now determine the default colorType and alphaType and set the required transforms.

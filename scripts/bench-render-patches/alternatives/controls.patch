@@ -1,0 +1,780 @@
+--- service.c
++++ service.c
+@@ -7,7 +7,6 @@
+ #include <errno.h>
+ #include <freebsd/tree.h>
+ #include <math.h>
+-#include <stdbit.h>
+ #include <stdckdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -36,37 +35,16 @@
+     uint64_t node;
+     double x, y;
+ };
+-struct overlay_leaf {
+-    size_t bytes;
+-    uint64_t refs;
++struct overlay_leaf { size_t bytes; uint64_t refs;
++#ifdef RANK_LEAVES
+     uint64_t occupied;
+-    uint32_t count;
+-};
+-struct overlay_slot {
+-    uint64_t key;
+-    struct overlay_leaf *leaf;
+-};
+-struct overlay_head {
+-    size_t bytes;
+-    uint64_t refs;
+-    uint32_t count, records;
+-    bool dense;
+-    struct overlay_slot slots[];
+-};
++#endif
++    uint32_t count; alignas(8) unsigned char rows[]; };
++struct overlay_slot { uint64_t key; struct overlay_leaf *leaf; uint32_t start; };
++struct overlay_head { size_t bytes; uint64_t refs; uint32_t count, records; bool dense; struct overlay_slot slots[]; };
+ struct patch_state {
+-    struct gb_render_service *service;
+-    struct gb_scene_image *image;
+-    uint64_t references;
+-    size_t own_bytes;
+-    uint64_t storage_refs;
+-    union {
+-        struct overlay_head *head;
+-        struct patch_state *owner;
+-    } domains[3];
+-    uint32_t text_count, visual_count, scroll_count;
+-    uint32_t packed_styles;
+-    uint8_t packed_mask, owned_mask, text_shift;
+-    bool wide_visual;
++    struct gb_render_service *service; struct gb_scene_image *image; uint64_t references; size_t allocation;
++    struct overlay_head *heads[3]; uint32_t text_count,visual_count,scroll_count;
+ };
+
+ struct scene;
+@@ -104,7 +82,6 @@
+     uint64_t start_ns, duration_ns;
+     uint32_t prop_mask;
+     uint8_t easing;
+-    bool patch_source;
+     float bezier[4];
+     struct gb_visual_style from, to;
+ };
+@@ -218,7 +195,7 @@
+     return s->scene_used + gb_pixel_pool_usage(s->pixel_pool).bytes;
+ }
+
+-#include "patch_overlay_private.h"
++#include "overlay.h"
+ static uint64_t asset_revision(const struct asset *a)
+ {
+     if (!a || !a->image)
+@@ -246,37 +223,21 @@
+            (!a.length || a.data == b.data || !memcmp(a.data, b.data, a.length));
+ }
+
+-struct asset_appearance {
+-    uint32_t background;
+-    const struct gb_visual_style *visual;
+-};
+-static struct asset_appearance asset_appearance(const struct asset *a, uint64_t node)
+-{
+-    if (!a || !a->image)
+-        return (struct asset_appearance){};
+-    struct patch_visual_entry value;
+-    bool found = patch_read_visual(a->patch, node, &value);
+-    return (struct asset_appearance){
+-        found ? value.background : gb_scene_image_background(a->image, node),
+-        found && value.has_visual
+-            ? (gb_visual_style_is_plain(value.visual) ? nullptr : value.visual)
+-            : gb_scene_image_visual(a->image, node)};
+-}
+-static inline uint32_t asset_background(const struct asset *a, uint64_t node)
++static uint32_t asset_background(const struct asset *a, uint64_t node)
+ {
+     if (!a || !a->image)
+         return 0;
+-    struct patch_visual_entry value;
+-    return patch_read_visual(a->patch, node, &value) ? value.background
+-                                                     : gb_scene_image_background(a->image, node);
+-}
++    const struct patch_visual_entry *ve = patch_find_visual(a->patch, node);
++    return ve ? ve->background : gb_scene_image_background(a->image, node);
++}
++
+ static const struct gb_visual_style *asset_visual(const struct asset *a, uint64_t node)
+ {
+     if (!a || !a->image)
+         return nullptr;
+-    struct patch_visual_entry value;
+-    if (patch_read_visual(a->patch, node, &value) && value.has_visual)
+-        return gb_visual_style_is_plain(value.visual) ? nullptr : value.visual;
++    const struct patch_visual_entry *ve = patch_find_visual(a->patch, node);
++    if (ve && ve->has_visual)
++        return gb_visual_style_is_plain(ve->visual) ? nullptr : ve->visual;
+     return gb_scene_image_visual(a->image, node);
+ }
+
+@@ -375,8 +336,7 @@
+ static void effective_asset_visual(const struct asset *a, uint64_t node,
+                                    struct gb_visual_style *out)
+ {
+-    struct asset_appearance appearance = asset_appearance(a, node);
+-    effective_visual_parts(a->image, node, appearance.background, appearance.visual, out);
++    effective_visual_parts(a->image, node, asset_background(a, node), asset_visual(a, node), out);
+ }
+
+ static double cubic_sample(double a1, double a2, double t)
+@@ -584,16 +544,14 @@
+     scene->trans_count = write;
+ }
+
+-static size_t upsert_transition(struct scene *scene, uint64_t src, uint64_t now_ns,
+-                                const struct gb_visual_style *from,
+-                                const struct gb_visual_style *to, size_t existing_slot,
+-                                size_t available, bool patch_source)
++static void upsert_transition(struct gb_render_service *s, struct scene *scene, uint64_t src,
++                              uint64_t now_ns, const struct gb_visual_style *from,
++                              const struct gb_visual_style *to, size_t existing_slot)
+ {
+     uint32_t changed = diff_visual_props(from, to) & to->transition_mask;
+     if (!changed)
+-        return 0;
++        return;
+     struct node_transition next_tr = {.source_id = src,
+-                                      .patch_source = patch_source,
+                                       .start_ns = now_ns,
+                                       .duration_ns = to->transition_duration_ns,
+                                       .prop_mask = changed,
+@@ -603,24 +561,23 @@
+     memcpy(next_tr.bezier, to->transition_bezier, sizeof(next_tr.bezier));
+     if (existing_slot != SIZE_MAX) {
+         scene->transitions[existing_slot] = next_tr;
+-        return 0;
+-    }
+-    size_t growth = 0;
++        return;
++    }
+     if (scene->trans_count == scene->trans_cap) {
+         size_t ncap = scene->trans_cap ? scene->trans_cap * 2 : 4;
+         size_t add_bytes = (ncap - scene->trans_cap) * sizeof(*scene->transitions);
+-        if (add_bytes > available)
+-            return 0;
++        size_t used = scene_bytes(s);
++        if (used >= s->scene_limit || add_bytes > s->scene_limit - used)
++            return;
+         struct node_transition *grown =
+             realloc(scene->transitions, ncap * sizeof(*scene->transitions));
+         if (!grown)
+-            return 0;
++            return;
+         scene->transitions = grown;
+         scene->trans_cap = ncap;
+-        growth = add_bytes;
++        s->scene_used += add_bytes;
+     }
+     scene->transitions[scene->trans_count++] = next_tr;
+-    return growth;
+ }
+
+ struct src_index_slot {
+@@ -723,44 +680,59 @@
+         }
+         if (!found_from)
+             continue;
+-        s->scene_used += upsert_transition(scene, src, now_ns, &from, &to, existing_slot,
+-                                           s->scene_limit - scene_bytes(s), false);
++        upsert_transition(s, scene, src, now_ns, &from, &to, existing_slot);
+     }
+     free(old_map);
+ }
+
+-static size_t apply_patch_transitions(struct scene *scene, const struct overlay_packet *packet,
+-                                      const struct asset *next, uint64_t now, size_t available)
+-{
+-    prune_transitions(scene, now);
+-    size_t original = scene->trans_count, spent = 0;
+-    for (size_t i = 0; i < original; i++)
+-        scene->transitions[i].patch_source = false;
+-    const struct gb_layout_input *in = gb_scene_image_layout(next->image);
+-    struct delta_groups touched = {.packet = packet, .domain = VISUAL_ROWS};
+-    uint64_t node;
+-    while (next_touched(&touched, &node)) {
+-        const struct gb_visual_style *style = asset_visual(next, node);
+-        if (!style || !style->transition_duration_ns || !style->transition_mask)
++static void capture_patch_transition_from(struct scene *scene, const uint64_t *touched_nodes,
++                                          uint32_t touched_count, uint64_t now_ns,
++                                          struct gb_visual_style *out_from)
++{
++    if (!touched_count || !scene->active.image)
++        return;
++    prune_transitions(scene, now_ns);
++    const struct gb_layout_input *in = gb_scene_image_layout(scene->active.image);
++    for (uint32_t ti = 0; ti < touched_count; ++ti) {
++        uint64_t node = touched_nodes[ti];
++        uint64_t src = node_source_id(in, node);
++        bool found_active = false;
++        for (size_t k = 0; k < scene->trans_count; ++k) {
++            if (scene->transitions[k].source_id == src) {
++                eval_transition_style(&scene->transitions[k], now_ns, &out_from[ti]);
++                found_active = true;
++                break;
++            }
++        }
++        if (!found_active)
++            effective_asset_visual(&scene->active, node, &out_from[ti]);
++    }
++}
++
++static void commit_patch_transitions(struct gb_render_service *s, struct scene *scene,
++                                     const uint64_t *touched_nodes,
++                                     const struct gb_visual_style *from_styles,
++                                     uint32_t touched_count, uint64_t now_ns)
++{
++    if (!touched_count || !scene->active.image)
++        return;
++    const struct gb_layout_input *in = gb_scene_image_layout(scene->active.image);
++    for (uint32_t ti = 0; ti < touched_count; ++ti) {
++        uint64_t node = touched_nodes[ti];
++        struct gb_visual_style to;
++        effective_asset_visual(&scene->active, node, &to);
++        if (!to.transition_duration_ns || !to.transition_mask)
+             continue;
+         uint64_t src = node_source_id(in, node);
+-        size_t slot = 0;
+-        while (slot < scene->trans_count && scene->transitions[slot].source_id != src)
+-            slot++;
+-        struct gb_visual_style from, to;
+-        if (slot < original) {
+-            if (scene->transitions[slot].patch_source)
+-                from = scene->transitions[slot].from;
+-            else
+-                eval_transition_style(&scene->transitions[slot], now, &from);
+-        } else
+-            effective_asset_visual(&scene->active, node, &from);
+-        effective_asset_visual(next, node, &to);
+-        spent += upsert_transition(scene, src, now, &from, &to,
+-                                   slot == scene->trans_count ? SIZE_MAX : slot, available - spent,
+-                                   true);
+-    }
+-    return spent;
++        size_t existing_slot = SIZE_MAX;
++        for (size_t k = 0; k < scene->trans_count; ++k) {
++            if (scene->transitions[k].source_id == src) {
++                existing_slot = k;
++                break;
++            }
++        }
++        upsert_transition(s, scene, src, now_ns, &from_styles[ti], &to, existing_slot);
++    }
+ }
+
+ static int cmp_marquee(const void *left, const void *right)
+@@ -1625,20 +1597,13 @@
+         if (a->patch && a->patch->scroll_count) {
+             const struct gb_layout_input *in = gb_scene_image_layout(a->image);
+             bool any_applied = false;
+-            bool packed = is_packed(a->patch, SCROLL_ROWS);
+-            const struct overlay_head *head =
+-                packed ? nullptr : a->patch->domains[SCROLL_ROWS].head;
+-            uint32_t groups = packed ? 1u : head->count;
+-            for (uint32_t g = 0; g < groups; g++) {
+-                const struct patch_scroll_entry *rows =
+-                    packed ? (const void *)packed_rows(a->patch, SCROLL_ROWS)
+-                           : (const void *)(head->slots[g].leaf + 1);
+-                uint32_t count = packed ? a->patch->scroll_count : head->slots[g].leaf->count;
+-                for (uint32_t i = 0; i < count; i++) {
+-                    const struct patch_scroll_entry *v = rows + i;
+-                    uint64_t src = node_source_id(in, v->node);
+-                    if (!gb_geometry_patch_scroll(scene->geometry, src, v->x, v->y))
+-                        any_applied = true;
++            const struct overlay_head *scrolls=a->patch->heads[SCROLL_ROWS];
++            for(uint32_t g=0;g<scrolls->count;g++){
++                const struct overlay_leaf *leaf=scrolls->slots[g].leaf;
++                for(uint32_t i=0;i<leaf->count;i++){
++                    const struct patch_scroll_entry *v=row_at(leaf,SCROLL_ROWS,i);
++                    uint64_t src=node_source_id(in,v->node);
++                    if(!gb_geometry_patch_scroll(scene->geometry,src,v->x,v->y))any_applied=true;
+                 }
+             }
+             if (any_applied) {
+@@ -1834,6 +1799,39 @@
+     return 0;
+ }
+
++static int cmp_u64_asc(const void *a, const void *b)
++{
++    uint64_t va = *(const uint64_t *)a, vb = *(const uint64_t *)b;
++    return (va > vb) - (va < vb);
++}
++
++static int cmp_text_entry(const void *a, const void *b)
++{
++    uint64_t va = ((const struct patch_text_entry *)a)->node;
++    uint64_t vb = ((const struct patch_text_entry *)b)->node;
++    return (va > vb) - (va < vb);
++}
++
++static int cmp_visual_entry(const void *a, const void *b)
++{
++    uint64_t va = ((const struct patch_visual_entry *)a)->node;
++    uint64_t vb = ((const struct patch_visual_entry *)b)->node;
++    return (va > vb) - (va < vb);
++}
++
++static int cmp_scroll_entry(const void *a, const void *b)
++{
++    uint64_t va = ((const struct patch_scroll_entry *)a)->node;
++    uint64_t vb = ((const struct patch_scroll_entry *)b)->node;
++    return (va > vb) - (va < vb);
++}
++
++struct follower_op_staged {
++    uint32_t slot;
++    uint64_t target_box;
++    uint32_t tau_usec;
++};
++
+ static int patch_scene(struct gb_render_service *s, struct scene *scene, const uint8_t *bytes,
+                        uint32_t length, const struct gb_render_patch_header *hdr,
+                        struct gb_render_result *result)
+@@ -1848,28 +1846,38 @@
+     const struct patch_state *old_p = a->patch;
+
+     /* Phase 1: Zero-mutation full validation and staging of the next immutable patch_state. */
++    struct gb_render_patch_op *ops = nullptr;
++    if (hdr->op_count) {
++        size_t ops_bytes;
++        if (ckd_mul(&ops_bytes, hdr->op_count, sizeof(*ops)))
++            return -EOVERFLOW;
++        ops = malloc(ops_bytes);
++        if (!ops)
++            return -ENOMEM;
++    }
++
+     int r = 0;
++    uint32_t op_text_n = 0, op_vis_n = 0, op_scroll_n = 0, op_foll_n = 0;
++    struct follower_op_staged *foll_ops = nullptr;
++    struct patch_text_entry *texts = nullptr;
++    struct patch_visual_entry *visuals = nullptr;
++    struct patch_scroll_entry *scrolls = nullptr;
++    uint64_t *touched_vis = nullptr;
++    struct gb_visual_style *touched_from = nullptr;
++    uint64_t *new_dirty_texts = nullptr;
++    uint32_t touched_vis_n = 0, new_dirty_text_n = 0;
++    uint8_t *slab = nullptr;
+     struct patch_state *np = nullptr;
+-    enum { STACK_REFS = 32 };
+-    struct incoming inline_refs[STACK_REFS], *allocated_refs = nullptr;
+-    struct overlay_packet packet = {.bytes = bytes, .length = length};
+-    uint64_t wire_text_bytes = 0;
+-    bool followers = false;
+-    uint64_t previous[DOMAIN_COUNT] = {};
+-    uint32_t new_dirty_text_n = 0;
+-    for (uint32_t at = GB_RENDER_PATCH_BYTES; at < length;) {
+-        struct gb_render_patch_op value;
+-        uint32_t step;
+-        r = gb_render_patch_op_read(bytes + at, length - at, &value, &step);
++    struct incoming *delta=NULL,*lists[3]={};
++
++    uint32_t off = GB_RENDER_PATCH_BYTES;
++    for (uint32_t i = 0; i < hdr->op_count; ++i) {
++        uint32_t consumed = 0;
++        r = gb_render_patch_op_read(bytes + off, length - off, &ops[i], &consumed);
+         if (r)
+             goto fail;
+-        at += step;
+-        const struct gb_render_patch_op *op = &value;
+-        unsigned domain = op_domain(op->kind);
+-        if (domain < DOMAIN_COUNT) {
+-            packet.unordered[domain] |= packet.counts[domain] && previous[domain] > op->node;
+-            previous[domain] = op->node;
+-        }
++        off += consumed;
++        const struct gb_render_patch_op *op = &ops[i];
+         switch (op->kind) {
+         case GB_PATCH_TEXT:
+             if (op->node >= in->count ||
+@@ -1885,8 +1893,7 @@
+                 r = -EILSEQ;
+                 goto fail;
+             }
+-            ++packet.counts[TEXT_ROWS];
+-            wire_text_bytes += op->text.length;
++            ++op_text_n;
+             break;
+         case GB_PATCH_BG:
+             if (op->node >= in->count) {
+@@ -1894,7 +1901,7 @@
+                 r = -EINVAL;
+                 goto fail;
+             }
+-            ++packet.counts[VISUAL_ROWS];
++            ++op_vis_n;
+             break;
+         case GB_PATCH_VISUAL: {
+             if (op->node >= in->count) {
+@@ -1909,7 +1916,7 @@
+                 result->node = op->node;
+                 goto fail;
+             }
+-            ++packet.counts[VISUAL_ROWS];
++            ++op_vis_n;
+             break;
+         }
+         case GB_PATCH_SCROLL: {
+@@ -1925,7 +1932,7 @@
+                 r = -EINVAL;
+                 goto fail;
+             }
+-            ++packet.counts[SCROLL_ROWS];
++            ++op_scroll_n;
+             break;
+         }
+         case GB_PATCH_FOLLOWER: {
+@@ -1941,7 +1948,7 @@
+                 r = -ENOENT;
+                 goto fail;
+             }
+-            followers = true;
++            ++op_foll_n;
+             break;
+         }
+         default:
+@@ -1950,54 +1957,72 @@
+         }
+     }
+
+-    /* An existing text directory keeps its key partition across immutable versions. */
+-    packet.text_shift =
+-        old_p && old_p->text_count ? old_p->text_shift
+-        : packet.counts[TEXT_ROWS] &&
+-                wire_text_bytes >= (uint64_t)packet.counts[TEXT_ROWS] * GB_LARGE_TEXT_BYTES
+-            ? GB_LARGE_TEXT_SHIFT
+-            : GB_OVERLAY_SHIFT;
+-    size_t n = (size_t)packet.counts[0] + packet.counts[1] + packet.counts[2], np_alloc = 0,
+-           old_credit = 0;
+-    bool need_overlay = n != 0;
+-    /* Small updates need no heap index. A constrained workspace can always replay the
+-     * immutable input by occupied 64-node ranges. */
+-    size_t work = s->work_limit - s->work_used;
+-    bool use_index = n > 1 && (n <= STACK_REFS || n <= work / sizeof(struct incoming));
+-    struct incoming *refs = use_index && n <= STACK_REFS ? inline_refs : nullptr;
+-    if (use_index && !refs) {
+-        allocated_refs = malloc(n * sizeof(*refs));
+-        refs = allocated_refs;
+-        if (refs)
+-            work -= n * sizeof(*refs);
+-    }
+-    if (refs) {
+-        packet.refs[0] = refs;
+-        packet.refs[1] = refs + packet.counts[0];
+-        packet.refs[2] = packet.refs[1] + packet.counts[1];
+-        uint32_t index[DOMAIN_COUNT] = {};
+-        for (uint32_t at = GB_RENDER_PATCH_BYTES; at < length;) {
+-            uint32_t start = at;
+-            struct gb_render_patch_op op = validated_op(&packet, at, &at);
+-            unsigned d = op_domain(op.kind);
+-            if (d < DOMAIN_COUNT)
+-                packet.refs[d][index[d]++] = (struct incoming){op.node, start};
+-        }
+-        for (unsigned d = 0; d < DOMAIN_COUNT; d++)
+-            if (packet.unordered[d])
+-                order_refs(packet.refs[d], packet.counts[d], work);
+-    }
+-    size_t dirty_grow_bytes = 0, dirty_minimum = 0;
++    if (op_foll_n) {
++        foll_ops = malloc((size_t)op_foll_n * sizeof(*foll_ops));
++        if (!foll_ops) {
++            r = -ENOMEM;
++            goto fail;
++        }
++        uint32_t fi = 0;
++        for (uint32_t i = 0; i < hdr->op_count; ++i) {
++            if (ops[i].kind != GB_PATCH_FOLLOWER)
++                continue;
++            uint64_t fbox = ops[i].node;
++            struct gb_layout_node fln;
++            (void)gb_layout_input_node(in, fbox, &fln);
++            foll_ops[fi++] = (struct follower_op_staged){
++                .slot = follower_position(a, fbox),
++                .target_box = ops[i].follower.target_box,
++                .tau_usec = ops[i].follower.tau_usec ? ops[i].follower.tau_usec
++                                                     : follower_tau_usec(fln.style->follower_tau)};
++        }
++    }
++
++    bool need_overlay = op_text_n || op_vis_n || op_scroll_n;
++    uint32_t text_n = 0, vis_n = 0, scroll_n = 0;
++    size_t slab_len = 0;
++    size_t np_alloc = 0;
++
++    uint32_t kinds[3]={op_text_n,op_vis_n,op_scroll_n};
++    if (need_overlay) {
++        size_t all=(size_t)op_text_n+op_vis_n+op_scroll_n;
++        delta=malloc(all*sizeof(*delta));if(!delta){r=-ENOMEM;goto fail;}
++        lists[0]=delta;lists[1]=delta+op_text_n;lists[2]=lists[1]+op_vis_n;
++        uint32_t at[3]={};
++        for(uint32_t i=0;i<hdr->op_count;i++){
++            unsigned k=ops[i].kind==GB_PATCH_TEXT?TEXT_ROWS:ops[i].kind==GB_PATCH_SCROLL?SCROLL_ROWS:VISUAL_ROWS;
++            if (ops[i].kind!=GB_PATCH_FOLLOWER) lists[k][at[k]++]=(struct incoming){ops[i].node,i};
++        }
++        np=calloc(1,sizeof(*np));if(!np){r=-ENOMEM;goto fail;}
++        np->references=1;np->service=s;np->image=a->image;gb_scene_image_acquire(a->image);np_alloc=sizeof(*np);
++        for(unsigned d=0;d<3;d++){
++            if ((r=order_refs(lists[d],kinds[d])) ||
++                (r=construct_head(d,old_p?old_p->heads[d]:NULL,lists[d],kinds[d],ops,img,hdr->revision,&np->heads[d],&np_alloc)))goto fail;
++        }
++        np->allocation=np_alloc;np->text_count=np->heads[0]?np->heads[0]->records:0;
++        np->visual_count=np->heads[1]?np->heads[1]->records:0;np->scroll_count=np->heads[2]?np->heads[2]->records:0;
++        if(op_vis_n){
++            touched_vis=malloc((size_t)op_vis_n*sizeof(*touched_vis));if(!touched_vis){r=-ENOMEM;goto fail;}
++            for(uint32_t i=0;i<op_vis_n;i++)
++                if(i==0||lists[1][i-1].key!=lists[1][i].key)touched_vis[touched_vis_n++]=lists[1][i].key;
++            touched_from=malloc((size_t)touched_vis_n*sizeof(*touched_from));if(!touched_from){r=-ENOMEM;goto fail;}
++        }
++    }
++
++    /* Compute deduplicated dirty text nodes and any required dirty_text_nodes growth. */
++    size_t dirty_grow_bytes = 0;
+     uint32_t dirty_next_cap = scene->dirty_text_cap;
+-    if (packet.counts[TEXT_ROWS]) {
+-        struct delta_groups text = {.packet = &packet, .domain = TEXT_ROWS};
+-        uint32_t k = 0;
+-        uint64_t id;
+-        while (next_touched(&text, &id)) {
+-            while (k < scene->dirty_text_count && scene->dirty_text_nodes[k] < id)
+-                k++;
+-            if (k == scene->dirty_text_count || scene->dirty_text_nodes[k] != id)
+-                new_dirty_text_n++;
++    if (op_text_n) {
++        new_dirty_texts = malloc((size_t)op_text_n * sizeof(*new_dirty_texts));
++        if (!new_dirty_texts) {
++            r = -ENOMEM;
++            goto fail;
++        }
++        uint32_t k=0;
++        for(uint32_t i=0;i<op_text_n;i++){
++            uint64_t nid=lists[0][i].key;if(i && nid==lists[0][i-1].key)continue;
++            while(k<scene->dirty_text_count&&scene->dirty_text_nodes[k]<nid)k++;
++            if(k==scene->dirty_text_count||scene->dirty_text_nodes[k]!=nid)new_dirty_texts[new_dirty_text_n++]=nid;
+         }
+         if (new_dirty_text_n > UINT32_MAX - scene->dirty_text_count) {
+             r = -EOVERFLOW;
+@@ -2005,11 +2030,6 @@
+         }
+         uint32_t need_dirty = scene->dirty_text_count + new_dirty_text_n;
+         if (need_dirty > dirty_next_cap) {
+-            if (ckd_mul(&dirty_minimum, (size_t)(need_dirty - scene->dirty_text_cap),
+-                        sizeof(*scene->dirty_text_nodes))) {
+-                r = -EOVERFLOW;
+-                goto fail;
+-            }
+             dirty_next_cap = dirty_next_cap ? dirty_next_cap : 4u;
+             while (dirty_next_cap < need_dirty) {
+                 if (dirty_next_cap > UINT32_MAX / 2u) {
+@@ -2026,14 +2046,20 @@
+         }
+     }
+
+-    if (need_overlay) {
+-        r = plan_and_stage(s, old_p, &packet, a->image, hdr->revision, &dirty_grow_bytes,
+-                           dirty_minimum, &np, &np_alloc, &old_credit);
+-        if (r)
++    /* Check scene_limit budget atomically BEFORE allocating final persistent storage. */
++    size_t total_add = 0;
++    if (ckd_add(&total_add, np_alloc, dirty_grow_bytes)) {
++        r = -EOVERFLOW;
++        goto fail;
++    }
++    size_t old_freeable = need_overlay ? old_credit(old_p) : 0;
++    while (total_add > s->scene_limit - (scene_bytes(s) - old_freeable)) {
++        if (!gb_renderer_reclaim_pixels(s->renderer)) {
++            r = -ENOSPC;
+             goto fail;
+-    }
+-    if (dirty_grow_bytes == dirty_minimum && dirty_minimum)
+-        dirty_next_cap = scene->dirty_text_count + new_dirty_text_n;
++        }
++    }
++
+     /* Allocate final persistent buffers while still in Phase 1 (fallible, zero mutation). */
+     uint64_t *grown_dirty = nullptr;
+     if (dirty_grow_bytes) {
+@@ -2048,17 +2074,14 @@
+             goto fail;
+         }
+     }
+-    /* All required allocations have succeeded. Existing transition sources still belong to
+-     * the old asset. Grow optional transitions only from the exact final scene headroom. */
++    /* Phase 2: Infallible atomic commit.
++     * Capture pre-patch 'from' visual styles before swapping a->patch, then commit
++     * dirty_text_nodes and a->patch (updating s->scene_used and releasing old_p) BEFORE
++     * allocating any new transition slots so scene_bytes(s) <= s->scene_limit always holds. */
+     uint64_t now_ns = service_clock_ns(s);
+-    size_t transition_growth = 0;
+-    if (packet.counts[VISUAL_ROWS]) {
+-        struct asset projected = *a;
+-        projected.patch = np;
+-        size_t available =
+-            s->scene_limit - (scene_bytes(s) - old_credit + np_alloc + dirty_grow_bytes);
+-        transition_growth = apply_patch_transitions(scene, &packet, &projected, now_ns, available);
+-    }
++    if (touched_vis_n && touched_from)
++        capture_patch_transition_from(scene, touched_vis, touched_vis_n, now_ns, touched_from);
++
+     if (grown_dirty) {
+         if (scene->dirty_text_count)
+             memcpy(grown_dirty, scene->dirty_text_nodes,
+@@ -2068,78 +2091,53 @@
+         scene->dirty_text_cap = dirty_next_cap;
+         s->scene_used += dirty_grow_bytes;
+     }
+-    if (new_dirty_text_n) {
+-        uint32_t count = scene->dirty_text_count, to = 0, from = 0;
+-        struct delta_groups text = {.packet = &packet, .domain = TEXT_ROWS};
+-        uint64_t id;
+-        uint64_t *nodes = scene->dirty_text_nodes;
+-        if (count)
+-            memmove(nodes + new_dirty_text_n, nodes, (size_t)count * sizeof(*nodes));
+-        uint64_t *prior = nodes + new_dirty_text_n;
+-        while (next_touched(&text, &id)) {
+-            while (from < count && prior[from] < id)
+-                nodes[to++] = prior[from++];
+-            if (from < count && prior[from] == id)
+-                from++;
+-            nodes[to++] = id;
+-        }
+-        if (from < count)
+-            memmove(nodes + to, prior + from, (size_t)(count - from) * sizeof(*nodes));
+-        scene->dirty_text_count = count + new_dirty_text_n;
++    if(new_dirty_text_n){
++        uint32_t a=scene->dirty_text_count,b=new_dirty_text_n,at=a+b;
++        scene->dirty_text_count=at;
++        while(b){if(a&&scene->dirty_text_nodes[a-1]>new_dirty_texts[b-1])
++                     scene->dirty_text_nodes[--at]=scene->dirty_text_nodes[--a];
++                 else scene->dirty_text_nodes[--at]=new_dirty_texts[--b];}
+     }
+     if (need_overlay) {
+-        struct delta_groups visual = {.packet = &packet, .domain = VISUAL_ROWS};
+-        uint64_t id;
+-        while (next_touched(&visual, &id)) {
+-            if ((in->kinds[id] & GB_LAYOUT_KIND_MASK) != GB_VIEW_TEXT)
+-                continue;
+-            struct patch_visual_entry before, after;
+-            const struct gb_visual_style *base = gb_scene_image_visual(img, id);
+-            a->marquee_candidates -= marquee_enabled(
+-                patch_read_visual(old_p, id, &before) && before.has_visual ? before.visual : base);
+-            a->marquee_candidates += marquee_enabled(
+-                patch_read_visual(np, id, &after) && after.has_visual ? after.visual : base);
+-        }
+-        if (a->patch)
+-            patch_state_release(a->patch);
+-        a->patch = np;
+-        s->scene_used += np_alloc;
+-        np = NULL;
+-    }
+-
+-    s->scene_used += transition_growth;
++        for(uint32_t i=0;i<touched_vis_n;i++){
++            uint64_t id=touched_vis[i];if((in->kinds[id]&GB_LAYOUT_KIND_MASK)!=GB_VIEW_TEXT)continue;
++            const struct patch_visual_entry *before=patch_find_visual(old_p,id),*after=patch_find_visual(np,id);
++            const struct gb_visual_style*base=gb_scene_image_visual(img,id);
++            a->marquee_candidates-=marquee_enabled(before&&before->has_visual?before->visual:base);
++            a->marquee_candidates+=marquee_enabled(after&&after->has_visual?after->visual:base);
++        }
++        if(a->patch)patch_state_release(a->patch);a->patch=np;s->scene_used+=np_alloc;np=NULL;
++    }
++
++    if (touched_vis_n && touched_from)
++        commit_patch_transitions(s, scene, touched_vis, touched_from, touched_vis_n, now_ns);
+
+     bool geom_ready = scene->geometry && scene->g_bound_image == img;
+-    if (need_overlay)
++    if (op_text_n || op_vis_n || op_scroll_n)
+         scene->g_patches_dirty = true;
+     else if (geom_ready && !scene->g_patches_dirty)
+         scene->g_revision = result->revision;
+     if (geom_ready) {
+-        for (uint32_t off = GB_RENDER_PATCH_BYTES; off < length;) {
+-            struct gb_render_patch_op op = validated_op(&packet, off, &off);
+-            if (op.kind == GB_PATCH_SCROLL)
+-                (void)gb_geometry_patch_scroll(scene->geometry, node_source_id(in, op.node),
+-                                               op.scroll.x, op.scroll.y);
+-            else if (op.kind == GB_PATCH_BG || op.kind == GB_PATCH_VISUAL)
+-                (void)gb_geometry_patch_paint_dirty(scene->geometry, node_source_id(in, op.node));
+-        }
+-    }
+-    if (followers)
+-        for (uint32_t off = GB_RENDER_PATCH_BYTES; off < length;) {
+-            struct gb_render_patch_op op = validated_op(&packet, off, &off);
+-            if (op.kind != GB_PATCH_FOLLOWER)
+-                continue;
+-            struct gb_layout_node ln;
+-            (void)gb_layout_input_node(in, op.node, &ln);
+-            struct scene_follower *sf = a->followers + follower_position(a, op.node);
+-            sf->target = op.follower.target_box;
+-            sf->tau = op.follower.tau_usec ? op.follower.tau_usec
+-                                           : follower_tau_usec(ln.style->follower_tau);
+-            if (geom_ready && apply_follower(scene->geometry, sf, true))
+-                abort();
+-            scene->last_follower_step_ns = now_ns;
+-            scene->followers_dirty = true;
+-        }
++        for (uint32_t i = 0; i < hdr->op_count; ++i) {
++            if (ops[i].kind == GB_PATCH_SCROLL) {
++                (void)gb_geometry_patch_scroll(scene->geometry, node_source_id(in, ops[i].node),
++                                               ops[i].scroll.x, ops[i].scroll.y);
++            } else if (ops[i].kind == GB_PATCH_BG || ops[i].kind == GB_PATCH_VISUAL) {
++                (void)gb_geometry_patch_paint_dirty(scene->geometry,
++                                                    node_source_id(in, ops[i].node));
++            }
++        }
++    }
++    for (uint32_t i = 0; i < op_foll_n; ++i) {
++        const struct follower_op_staged *fo = &foll_ops[i];
++        struct scene_follower *sf = a->followers + fo->slot;
++        sf->target = fo->target_box;
++        sf->tau = fo->tau_usec;
++        if (geom_ready && apply_follower(scene->geometry, sf, true))
++            abort(); /* Validated target and pre-reserved slot. */
++        scene->last_follower_step_ns = now_ns;
++        scene->followers_dirty = true;
++    }
+
+     a->patched_revision = scene->admitted = result->revision;
+     r = 0;
+@@ -2147,7 +2145,16 @@
+ fail:
+     if (np)
+         patch_state_free_unaccounted(np);
+-    free(allocated_refs);
++    free(slab);
++    free(new_dirty_texts);
++    free(touched_from);
++    free(touched_vis);
++    free(scrolls);
++    free(visuals);
++    free(texts);
++    free(foll_ops);
++    free(delta);
++    free(ops);
+     return r;
+ }
+
+@@ -2340,11 +2347,10 @@
+     if (!out || node >= in->count)
+         return -EINVAL;
+     const struct gb_image_run *pixels = gb_scene_image_pixels(img, node);
+-    struct asset_appearance appearance = asset_appearance(a, node);
+-    *out = (struct gb_paint_item){.background = appearance.background,
++    *out = (struct gb_paint_item){.background = asset_background(a, node),
+                                   .text = asset_text(a, node),
+                                   .image = pixels && pixels->asset ? pixels : nullptr,
+-                                  .visual = appearance.visual,
++                                  .visual = asset_visual(a, node),
+                                   .provider_subtree = gb_scene_image_provider(img, node),
+                                   .provider_admitted = true,
+                                   .provider_identity = gb_scene_image_provider_id(img, node)};

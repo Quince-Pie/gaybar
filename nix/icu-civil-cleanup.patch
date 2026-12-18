@@ -1,0 +1,14 @@
+--- a/i18n/dtfmtsym.cpp
++++ b/i18n/dtfmtsym.cpp
+@@ -548,8 +548,9 @@ void DateFormatSymbols::dispose()
+     delete[] fDayOfMonthOrdinalNames;
+     delete[] fDayOfMonthCardinalNames;
+ 
+-    actualLocale = Locale::getRoot();
+-    validLocale = Locale::getRoot();
++    // dispose() is followed by copyData() or member destruction. Replacing
++    // these values here is unnecessary and can recreate the locale cache
++    // after that cache has already been destroyed by u_cleanup().
+     disposeZoneStrings();
+ }
+ 

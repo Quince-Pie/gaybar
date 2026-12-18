@@ -1,0 +1,303 @@
+// Shared by Graphite (SkRuntimeEffect) and the software material rasterizer.
+// Coordinates are pixel centers. All samplers return raw sRGB, as in the
+// QuartzCore BGRA8 render passes. Only the final premultiplied pixel goes
+// through Skia color management.
+
+float3 sat3(float3 x) {
+    return clamp(x, 0.0, 1.0);
+}
+
+float4 quant_u8(float4 c) {
+    return floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5) * (1.0 / 255.0);
+}
+
+float4 sample_pyramid(float2 uv, float lod) {
+    float2 uvc = clamp(uv, 0.0, 1.0);
+    if (lod <= 0.0) {
+        return sample_mip_level(uvc, 0);
+    }
+    float max_lv = u_p[0].w;
+    float clod = clamp(lod, 0.0, max_lv);
+    float fl = floor(clod);
+    float fr = clod - fl;
+    int l0 = int(fl);
+    float4 c0 = sample_mip_level(uvc, l0);
+    if (fr <= 1e-4 || fl >= max_lv) {
+        return c0;
+    }
+    float4 c1 = sample_mip_level(uvc, l0 + 1);
+    return mix(c0, c1, fr);
+}
+
+float grid_delta(float p, float lo, float hi, float l, float r, float left, float mid, float right) {
+    if (p >= hi) return r + (p - hi) * right;
+    return l + (p - lo) * (p < lo ? left : mid);
+}
+
+float2 grid_correction(float2 p, float4 s) {
+    float4 b=u_elem_box[1];
+    float4 e=u_elem_box[2];
+    float2 mid=u_elem_box[4].xy;
+    return float2(grid_delta(p.x,b.x,b.z,e.x,e.z,s.x,mid.x,s.z),
+                  grid_delta(p.y,b.y,b.w,e.y,e.w,s.y,mid.y,s.w));
+}
+
+float3 eval_single_elem(float2 pos, float4 box, float4 shape, float oval) {
+    float2 d = pos - box.xy;
+    if (u_p[0].z == 1.0 && shape.w < 0.5) {
+        float2 q = abs(d) - box.zw;
+        if (min(q.x, q.y) > -1.528665 * shape.x) {
+            float4 slopes = u_p[13].z > 0.5 ? u_elem_box[3] : u_elem_box[5];
+            d += grid_correction(pos, slopes);
+        }
+    }
+    return panel_shape(d.x,d.y,box.z,box.w,shape.x,shape.y,shape.z,oval,u_p[1].z);
+}
+
+float3 inline_field(float2 pos) {
+    float count = u_p[0].z;
+    float oval = u_p[1].y;
+    float3 acc = eval_single_elem(pos, u_elem_box[0], u_elem_shape[0], oval);
+    if (count == 1.0) return acc;
+    for (int i = 1; i < 8; ++i) {
+        if (float(i) < count) {
+            float3 cur = eval_single_elem(pos, u_elem_box[i], u_elem_shape[i], oval);
+            acc = panel_union(acc,cur,u_p[1].x);
+        }
+    }
+    // Match the RGBA16F field boundary even when no texture is needed.
+    float unit = u_p[1].z;
+    return float3(near_half(acc.x / unit) * unit, near_half(acc.y), near_half(acc.z));
+}
+
+float3 eval_glass_sdf(float2 pos) {
+    if (u_p[0].y > 0.5) {
+        float3 field = float4(sdf_glass.eval(pos - u_p[4].xy)).xyz;
+        field.x *= u_p[1].z;
+        return field;
+    }
+    return inline_field(pos);
+}
+
+float highlight(float3 sdf, float depth, float fw) {
+    float len = max(length(sdf.yz), 0.0001);
+    float facing = abs(sdf.z) / len;
+    float px = u_p[1].z;
+    return light_lobe(depth, fw, px, facing, u_opt[12].y, 0.75, 0.0)
+         + light_lobe(depth, fw, 8.0 * px, facing, u_opt[12].z, 1.0, 11.3359375);
+}
+
+// AppKit's glass button inserts a vibrantColorMatrix layer between the
+// refracting face and the rim. Each interaction belongs to one element,
+// even when several share a smooth distance field and one capture.
+// The control is clipped a second time by AppKit's superellipse mask.
+// This pass selects the dominant axis and differentiates its own distance.
+float control_distance(float2 pos, float4 box, float4 shape) {
+    float k = max(0.01, shape.x) * 1.528665;
+    float2 c = max((abs(pos - box.xy) - box.zw) / k + 1.0, 0.0);
+    float hi = max(c.x, c.y);
+    float t = hi > 0.0 ? sat1(min(c.x, c.y) / hi) : 0.0;
+    float poly = (((3.15601 - t * 0.926054) * t - 3.64122) * t + 1.26803) * t + 0.268531;
+    float continuous = length(c) - 1.0 / (1.0 - t * t * poly);
+    float circle = length(max(c * 1.528665 - 0.528665, 0.0)) * 0.65416557 - 0.65416557;
+    return near_half(mix(continuous, circle, c.y > c.x ? shape.y : shape.z)) * k;
+}
+
+float element_mask(float2 pos, float4 box, float4 shape) {
+    float d = control_distance(pos, box, shape);
+    if (abs(d) > 2.0) return d < 0.0 ? 1.0 : 0.0;
+    float2 step = float2(1.0) - 2.0 * mod(floor(pos) - floor(box.xy - box.zw), 2.0);
+    float sx = control_distance(pos + float2(step.x, 0.0), box, shape);
+    float sy = control_distance(pos + float2(0.0, step.y), box, shape);
+    return sat1(0.5 - d / max(0.0001, abs(sx - d) + abs(sy - d)));
+}
+
+float4 control_light(float4 o, float2 pos, float dist, float3 base) {
+    // A view can straddle a corner of the bar. Never light the exterior
+    // shadow through the rectangular bounds of that view.
+    if (u_p[9].w > 0.5 && dist > 0.0) return o;
+    float3 dst = o.xyz + (1.0 - o.w) * base;
+    float3 rgb = dst;
+    float mask = 0.0;
+    if (u_p[3].w != 0.0) {
+        mask = element_mask(pos, u_p[8], u_p[9]);
+        rgb = mix(dst, sat3(dst + u_p[3].w), mask);
+    }
+    if (u_p[12].w > 0.0) {
+        // A click is an offscreen group. Both glows are clipped by the
+        // expanded control and the final group is masked by the glass SDF.
+        float m = element_mask(pos, u_p[10], u_p[11]);
+        if (m > 0.0) {
+            float3 ink = mask > 0.0 ? sat3(dst + u_p[3].w) : dst;
+            float4 layer = quant_u8(float4(ink * m, m));
+            float3 wide = apply_cm(layer.xyz + dst * (1.0 - layer.w),
+                float4(1.15722656, -0.14306641, -0.01439667, 0.04998779),
+                float4(-0.04251099, 1.05664062, -0.01450348, 0.04998779),
+                float4(-0.04260254, -0.14294434, 1.18554688, 0.04998779));
+            float4 broad = quant_u8(float4(wide, 1.0) * (m * u_p[13].x));
+            layer = quant_u8(broad * m + layer * (1.0 - broad.w * m));
+            // Approximate the blurred circular shadow mask by a radial
+            // Gaussian fitted in units of the measured glow radius.
+            float2 delta = (pos - u_p[12].xy) * u_p[12].z;
+            float d = dot(delta, delta);
+            float spot = exp(-d * (0.384 + 0.003 * d)) * u_p[12].w;
+            float3 local = apply_cm(layer.xyz + dst * (1.0 - layer.w),
+                float4(5.57421875, -1.43066406, -0.14404297, 0.0),
+                float4(-0.42529297, 4.5703125, -0.14440918, 0.0),
+                float4(-0.42553711, -1.4296875, 5.85546875, 0.0)) * u_p[13].y;
+            float4 small = quant_u8(float4(local, 1.0) * spot);
+            layer = quant_u8(small * m + layer * (1.0 - small.w * m));
+            // The offscreen mask uses a derivative capped at one pixel.
+            float coverage = sat1(0.5 - dist);
+            rgb = layer.xyz * coverage + dst * (1.0 - layer.w * coverage);
+            mask = m * coverage;
+        }
+    }
+    // An unlit pixel can still have headroom above alpha. The rim
+    // resolves it against the original wallpaper later in this pass.
+    if (mask <= 0.0) return o;
+    if (u_p[0].x > 0.5)
+        return float4(sat3(rgb), 1.0);
+    // The compositor supplies no readable backdrop. Against the
+    // neutral reference, choose the least additional coverage that
+    // can carry the new color without violating premultiplication.
+    float3 needed = abs(2.0 * sat3(rgb) - 1.0);
+    float alpha = max(o.w, max(needed.x, max(needed.y, needed.z)));
+    return float4(clamp(rgb - 0.5 * (1.0 - alpha), float3(0.0), float3(alpha)), alpha);
+}
+
+half4 main(float2 coord) {
+    // Fragments always land on the device grid. Interpolated local
+    // coordinates in Graphite can be an ulp off at a diagonal normal
+    // tie or exactly one highlight height inside a fractional-scale rim.
+    float2 fragCoord = floor(coord) + 0.5;
+    float3 sdf = eval_glass_sdf(fragCoord);
+    float dist = sdf.x;
+    float2 grad = sdf.yz;
+    float fw = 1.0;
+    bool merged = u_p[0].y > 0.5 || u_p[0].z > 1.5;
+    bool analytic = !merged && u_p[13].z == 0.0;
+    float hl_depth = -dist, hl_width = 1.0;
+    if (abs(dist) < 2.0 || (merged && abs(dist) < 8.0 * u_p[1].z)) {
+        float2 step = float2(1.0) - 2.0 * mod(floor(fragCoord), 2.0);
+        step.y *= u_p[13].w;
+        float3 sx = eval_glass_sdf(fragCoord + float2(step.x, 0.0));
+        float3 sy = eval_glass_sdf(fragCoord + float2(0.0, step.y));
+        fw = max(abs(sx.x - dist) + abs(sy.x - dist), 0.0001);
+        if (analytic) {
+            // All lanes in a straight patch differentiate the rectangular
+            // distance, including helper lanes across a corner boundary.
+            float4 box=u_elem_box[0];
+            float2 a=fragCoord-box.xy;
+            float2 q=abs(a)-box.zw;
+            float4 b=u_elem_box[1];
+            if ((fragCoord.x>=b.x && fragCoord.x<b.z) || (fragCoord.y>b.y && fragCoord.y<=b.w)) {
+                float2 d=abs(a+step)-box.zw;
+                fw=max(abs(max(d.x,q.y)-dist)+abs(max(q.x,d.y)-dist),0.0001);
+            }
+        }
+        hl_width = fw;
+        if (merged) {
+            // The separate diffuse key/fill pass normalizes distance by
+            // the merged gradient before taking either quad derivative.
+            hl_depth /= max(length(grad), 0.0001);
+            float dx = sx.x / max(length(sx.yz), 0.0001);
+            float dy = sy.x / max(length(sy.yz), 0.0001);
+            hl_width = max(abs(dx + hl_depth) + abs(dy + hl_depth), 0.0001);
+        }
+    }
+    float coverage = sat1(0.5 - dist / fw);
+    float edge = edge_light(sdf, fw, coverage, u_p[3].xy, 1.0);
+    if (analytic && edge > 0.0) {
+        // The analytic pass has a one-point apron. The outer pass only
+        // casts a shadow. Metal includes the left and lower boundaries
+        // when mapped back from the bottom-up reference target.
+        float4 apron = u_elem_box[6];
+        if (fragCoord.x < apron.x || fragCoord.x >= apron.z ||
+            fragCoord.y <= apron.y || fragCoord.y > apron.w)
+            edge = 0.0;
+    }
+    float shadow = 0.0;
+    float ring = 0.0;
+    if (u_opt[3].y > 0.0 || (coverage < 1.0 && u_opt[3].x > 0.0)) {
+        float ds = eval_glass_sdf(fragCoord + float2(0.0, u_opt[2].z)).x;
+        float2 shadows = glass_shadow(ds, ds, coverage, u_p[1].z, 1.0);
+        shadow = shadows.x;
+        ring = shadows.y;
+    }
+    if (coverage <= 0.0 && edge <= 0.0001 && shadow <= 0.0001) {
+        return half4(0.0);
+    }
+
+    float3 rim=sdf;
+    float px=u_p[1].z;
+    if (!merged && u_p[1].w>0.5 && abs(hl_depth)<8.0*px) {
+        float4 box=u_elem_box[0];
+        float4 shape=u_elem_shape[0];
+        float4 split=u_elem_box[1];
+        float2 local=abs(fragCoord-box.xy)-box.zw;
+        bool tie=abs(local.x-local.y)<0.01*px;
+        bool key=abs(hl_depth-px)<0.01*px;
+        if (tie || key) {
+            float2 delta=grid_correction(fragCoord,u_elem_box[3]);
+            float2 signs=float2(fragCoord.x < box.x ? -1.0:1.0,fragCoord.y < box.y ? -1.0:1.0);
+            float2 q=abs((fragCoord-box.xy+delta)/px)-box.zw/px;
+            if ((fragCoord.x>=split.x && fragCoord.x<split.z) ||
+                (fragCoord.y>split.y && fragCoord.y<=split.w)) {
+                float ax=near_half(q.x),ay=near_half(q.y);
+                hl_depth=-max(ax,ay)*px;
+                if (tie && u_p[1].y==0.0) rim.yz = ax>ay ? float2(signs.x,0.0) : float2(0.0,signs.y);
+            } else if (key) {
+                float k=shape.x * 1.528665;
+                float extent=mix(k,shape.x,max(shape.y,shape.z));
+                float straight=min(max(local.x,local.y)+extent,0.0);
+                float cont=near_half((dist-straight)/k);
+                float curved=near_half(cont*k/px);
+                hl_depth=-near_half(near_half(straight/px)+curved)*px;
+            }
+        }
+    }
+    float hl = u_p[1].w > 0.5 ? highlight(rim, hl_depth, hl_width) : 0.0;
+    if (u_p[0].x < 0.5) {
+        // Compositor blur only supplies a region. Project the neutral-axis
+        // face response onto source-over and retain the measured edge masks.
+        float4 live = float4(float3(u_opt[13].x), u_opt[13].y) * coverage;
+        live.w += shadow * (1.0 - coverage);
+        live = mix(live, float4(0.0, 0.0, 0.0, 1.0), ring);
+        live = mix(live, float4(0.0, 0.0, 0.0, 1.0), -u_p[3].z * edge);
+        if (u_p[3].w != 0.0 || u_p[12].w > 0.0) {
+            live = control_light(live, fragCoord, dist, float3(0.5));
+        }
+        live = mix(live, float4(1.0), sat1(hl * 0.56));
+        return half4(live);
+    }
+
+    float2 uv = fragCoord * u_p[2].xy + u_p[2].zw;
+    float4 o = quant_u8(glass_source(uv, grad * u_p[2].xy, dist, u_p[1].z, coverage,
+                                     shadow, ring, edge, u_p[3].z, 1.0));
+
+    if (u_p[3].w != 0.0 || u_p[12].w > 0.0) {
+        float3 base = o.w < 1.0 ? float4(original.eval(fragCoord - u_p[4].zw)).xyz : float3(0.0);
+        o = quant_u8(control_light(o, fragCoord, dist, base));
+    }
+    if (hl > 0.0001) {
+        float3 dst = o.xyz;
+        if (o.w < 1.0) {
+            dst += (1.0 - o.w) * float4(original.eval(fragCoord - u_p[4].zw)).xyz;
+        }
+        float3 lit = apply_cm(dst, u_p[5], u_p[6], u_p[7]);
+        // Resolve the headroom gain against the real destination before
+        // publishing SDR. An overbright premultiplied RGB component would
+        // otherwise exceed alpha at the antialiased edge.
+        float3 color = mix(dst, clamp(lit, float3(-0.75), float3(1.0859375)), hl);
+        return half4(quant_u8(float4(color, 1.0)));
+    }
+    if (o.x > o.w || o.y > o.w || o.z > o.w) {
+        if (u_p[1].w > 0.5) {
+            float3 base = float4(original.eval(fragCoord - u_p[4].zw)).xyz;
+            return half4(quant_u8(float4(o.xyz + (1.0 - o.w) * base, 1.0)));
+        }
+        o.xyz = min(o.xyz, float3(o.w));
+    }
+    return half4(o);
+}

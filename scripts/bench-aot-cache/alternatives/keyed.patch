@@ -1,0 +1,166 @@
+--- a/src/artifact/cache.c
++++ b/src/artifact/cache.c
+@@ -39 +39 @@
+-    do {
++    do
+@@ -41 +41 @@
+-    } while (result < 0 && errno == EINTR);
++    while (result < 0 && errno == EINTR);
+@@ -58,3 +58,3 @@
+-static void remove_damaged(int directory, const char *name, const struct stat *damaged)
+-{
+-    int lock = locked_directory(directory, LOCK_EX);
++static void remove_damaged(int directory, const char *name, int opened, const struct stat *damaged)
++{
++    int lock = locked_directory(directory, LOCK_SH);
+@@ -64,3 +64,2 @@
+-    if (fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+-        current.st_dev == damaged->st_dev && current.st_ino == damaged->st_ino &&
+-        owned_file(&current))
++    if (acquire_lock(opened, LOCK_EX) == 0 &&  fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++        current.st_dev == damaged->st_dev && current.st_ino == damaged->st_ino && owned_file(&current))
+@@ -68,0 +68,46 @@
++}
++
++static int replace_artifact(int directory, const char *temporary, const char *name)
++{
++    int lock = locked_directory(directory, LOCK_SH);
++    if (lock < 0)
++        return lock;
++    int result = 0;
++    for (;;) {
++        if (renameat2(directory, temporary, directory, name, RENAME_NOREPLACE) == 0)
++            break;
++        result = -errno;
++        if (result != -EEXIST && result != -EOPNOTSUPP && result != -EINVAL && result != -ENOSYS)
++            break;
++        if (result == -EEXIST) {
++            int fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
++            if (fd < 0 && errno == ENOENT) {
++                result = 0;
++                continue;
++            }
++            if (fd >= 0) {
++                struct stat held, current;
++                if (fstat(fd, &held) == 0 && S_ISREG(held.st_mode)) {
++                    result = acquire_lock(fd, LOCK_EX);
++                    if (!result) {
++                        int changed = fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW);
++                        if ((changed < 0 && errno == ENOENT) || (!changed && (current.st_dev != held.st_dev || current.st_ino != held.st_ino))) {
++                            (void)close(fd);
++                            continue;
++                        }
++                        result = changed < 0 || renameat(directory, temporary, directory, name) < 0 ? -errno : 0;
++                    }
++                    (void)close(fd);
++                    break;
++                }
++                (void)close(fd);
++            }
++        }
++        /* Names whose current object cannot supply a regular-file lock retain rename semantics. */
++        result = acquire_lock(lock, LOCK_EX);
++        if (!result && renameat(directory, temporary, directory, name) < 0)
++            result = -errno;
++        break;
++    }
++    (void)close(lock);
++    return result;
+@@ -163 +208 @@
+-        remove_damaged(directory, name, &info);
++        remove_damaged(directory, name, fd, &info);
+@@ -216,2 +261,5 @@
+-    bool linked = false, published = false;
+-    int guard = -1;
++    bool linked = false;
++    if (flock(temporary, LOCK_EX | LOCK_NB) < 0) {
++        result = -errno;
++        goto done;
++    }
+@@ -221,4 +269,14 @@
+-    if (fchmod(temporary, 0400) < 0 || fsync(temporary) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
++    if (fchmod(temporary, 0400) < 0 || fsync(temporary) < 0 || fstat(temporary, &info) < 0) {
++        result = -errno;
++        goto done;
++    }
++    result = temporary_name(&info, temporary_path);
++    if (result < 0)
++        goto done;
++    /* The caller owns the O_TMPFILE open description. Linux permits its
++     * opener to publish it directly with the same credentials. */
++    if (linkat(temporary, "", directory, temporary_path, AT_EMPTY_PATH) < 0) {
++        result = -errno;
++        goto done;
++    }
++    linked = true;
+@@ -226,37 +284,3 @@
+-    /* A link into a vacant name can only increase the size an admission scan sees. */
+-    guard = locked_directory(directory, LOCK_SH);
+-    if (guard < 0) {
+-        result = guard;
+-        goto done;
+-    }
+-    if (linkat(temporary, "", directory, final_path, AT_EMPTY_PATH) == 0) {
+-        published = true;
+-        goto done;
+-    }
+-    if (errno != EEXIST) {
+-        result = -errno;
+-        goto done;
+-    }
+-    /* Replacing a name can shrink it. Serialize replacement with admission and deletion. */
+-    result = acquire_lock(guard, LOCK_EX);
+-    if (result < 0)
+-        goto done;
+-    result = acquire_lock(temporary, LOCK_EX | LOCK_NB);
+-    if (result < 0)
+-        goto done;
+-    if (fstat(temporary, &info) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
+-    result = temporary_name(&info, temporary_path);
+-    if (result < 0)
+-        goto done;
+-    if (linkat(temporary, "", directory, temporary_path, AT_EMPTY_PATH) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
+-    linked = true;
+-    if (renameat(directory, temporary_path, directory, final_path) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
++    result = replace_artifact(directory, temporary_path, final_path);
++    if (result < 0)
++        goto done;
+@@ -264 +288,2 @@
+-    published = true;
++    if (fsync(directory) < 0)
++        result = -errno;
+@@ -266,2 +290,0 @@
+-    if (guard >= 0 && close(guard) < 0 && !result)
+-        result = -errno;
+@@ -269,3 +291,0 @@
+-        result = -errno;
+-    /* Synchronize directory metadata after releasing the namespace. */
+-    if (published && fsync(directory) < 0 && !result)
+@@ -392,7 +411,0 @@
+-    /* Shared owners can only introduce names. Every artifact present at entry remains
+-     * visible with the same size for this pass, so a below-quota result is exact there. */
+-    result = acquire_lock(scan_fd, LOCK_SH);
+-    if (result < 0) {
+-        (void)close(scan_fd);
+-        return result;
+-    }
+@@ -410 +423 @@
+-    /* A few sparse files can exceed UINT64_MAX even though every size fits in off_t. */
++    /* An accepted 64-bit directory can contain several large sparse regular files. */
+@@ -436,2 +449,2 @@
+-                /* The set may have grown, and flock conversion may release the shared lock.
+-                 * Rank the complete current namespace after acquiring exclusive ownership. */
++                /* The cheap common pass retains no directory entries or inode references.
++                 * A destructive pass allocates and ranks a stable namespace under exclusion. */

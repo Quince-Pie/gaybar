@@ -1,0 +1,100 @@
+/- kdl-version 2
+
+// Minimal Gaybar configuration (schema 1)
+schema 1
+
+runtime renderer=auto
+
+theme font_size=14.5 foreground="#eaf0f8" background="#00000000" {
+    font_family Inter "Noto Sans" "DejaVu Sans"
+}
+
+provider cpu module="bundle:modules/cpu.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/stat" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider memory module="bundle:modules/memory.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="2s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/meminfo" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider clock module="bundle:modules/datetime.wasm" scope=global start=on-demand {
+    imports bar.calendar
+    grants {
+        time kind=clock {
+            config allocation_bytes="64KiB" timezone=#true locale=#true
+        }
+        changes kind=clock {
+            config allocation_bytes="64KiB" timezone=#true locale=#true
+        }
+        frames kind=frame {
+            config allocation_bytes="1MiB" max_bytes="64KiB"
+        }
+    }
+    config sampling=frame {
+        formats {
+            local pattern="EEE, MMM d · HH:mm:ss"
+        }
+    }
+}
+
+view main layout=row {
+    style gap=20 align=center justify=space-between {
+        padding 0 12
+    }
+    row {
+        style glass=capsule gap=16 align=center { padding 3 10 }
+        text {
+            source provider=cpu table=cpu row=0
+            parts {
+                - text="CPU "
+                - column=busy format=percent precision=0 fallback="—"
+            }
+        }
+        text {
+            source provider=memory table=summary row=0
+            parts {
+                - text="RAM "
+                - column=used format=iec fallback="—"
+            }
+        }
+    }
+    text {
+        style glass=capsule { padding 3 10 }
+        source provider=clock table=local row=0
+        parts {
+            - column=text fallback="—"
+        }
+    }
+}
+
+output {
+    glass style=regular appearance=dark elements=view
+    edge top
+    layer top
+    height 36.0
+    exclusive_zone height
+    view main
+    keyboard none
+    color_policy auto
+    scale compositor
+    ui_scale auto
+    match name="*"
+}

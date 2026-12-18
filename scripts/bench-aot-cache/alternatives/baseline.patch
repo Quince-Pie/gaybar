@@ -1,0 +1,203 @@
+--- a/src/artifact/cache.c
++++ b/src/artifact/cache.c
+@@ -36,35 +35,0 @@
+-static int acquire_lock(int fd, int mode)
+-{
+-    int result;
+-    do {
+-        result = flock(fd, mode);
+-    } while (result < 0 && errno == EINTR);
+-    return result < 0 ? -errno : 0;
+-}
+-static int locked_directory(int directory, int mode)
+-{
+-    /* fork, dup and SCM_RIGHTS share an open description. This operation owns its lock. */
+-    int fd = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+-    if (fd < 0)
+-        return -errno;
+-    int result = acquire_lock(fd, mode);
+-    if (result < 0) {
+-        (void)close(fd);
+-        return result;
+-    }
+-    return fd;
+-}
+-
+-static void remove_damaged(int directory, const char *name, const struct stat *damaged)
+-{
+-    int lock = locked_directory(directory, LOCK_EX);
+-    if (lock < 0)
+-        return;
+-    struct stat current;
+-    if (fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+-        current.st_dev == damaged->st_dev && current.st_ino == damaged->st_ino &&
+-        owned_file(&current))
+-        (void)unlinkat(directory, name, 0);
+-    (void)close(lock);
+-}
+-
+@@ -161,3 +126 @@
+-    /* The open damaged inode cannot be recycled during the name comparison. */
+-    if (is_owned && (result == -EBADMSG || result == -ENOEXEC || result == -EPROTO))
+-        remove_damaged(directory, name, &info);
++    /* Linux close consumes its descriptor even on a late error. */
+@@ -166,0 +130,2 @@
++        if (is_owned && (result == -EBADMSG || result == -ENOEXEC || result == -EPROTO))
++            (void)unlinkat(directory, name, 0);
+@@ -216,2 +181,5 @@
+-    bool linked = false, published = false;
+-    int guard = -1;
++    bool linked = false;
++    if (flock(temporary, LOCK_EX | LOCK_NB) < 0) {
++        result = -errno;
++        goto done;
++    }
+@@ -221,4 +189,14 @@
+-    if (fchmod(temporary, 0400) < 0 || fsync(temporary) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
++    if (fchmod(temporary, 0400) < 0 || fsync(temporary) < 0 || fstat(temporary, &info) < 0) {
++        result = -errno;
++        goto done;
++    }
++    result = temporary_name(&info, temporary_path);
++    if (result < 0)
++        goto done;
++    /* The caller owns the O_TMPFILE open description. Linux permits its
++     * opener to publish it directly with the same credentials. */
++    if (linkat(temporary, "", directory, temporary_path, AT_EMPTY_PATH) < 0) {
++        result = -errno;
++        goto done;
++    }
++    linked = true;
+@@ -226,33 +203,0 @@
+-    /* A link into a vacant name can only increase the size an admission scan sees. */
+-    guard = locked_directory(directory, LOCK_SH);
+-    if (guard < 0) {
+-        result = guard;
+-        goto done;
+-    }
+-    if (linkat(temporary, "", directory, final_path, AT_EMPTY_PATH) == 0) {
+-        published = true;
+-        goto done;
+-    }
+-    if (errno != EEXIST) {
+-        result = -errno;
+-        goto done;
+-    }
+-    /* Replacing a name can shrink it. Serialize replacement with admission and deletion. */
+-    result = acquire_lock(guard, LOCK_EX);
+-    if (result < 0)
+-        goto done;
+-    result = acquire_lock(temporary, LOCK_EX | LOCK_NB);
+-    if (result < 0)
+-        goto done;
+-    if (fstat(temporary, &info) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
+-    result = temporary_name(&info, temporary_path);
+-    if (result < 0)
+-        goto done;
+-    if (linkat(temporary, "", directory, temporary_path, AT_EMPTY_PATH) < 0) {
+-        result = -errno;
+-        goto done;
+-    }
+-    linked = true;
+@@ -264 +209,2 @@
+-    published = true;
++    if (fsync(directory) < 0)
++        result = -errno;
+@@ -266,2 +211,0 @@
+-    if (guard >= 0 && close(guard) < 0 && !result)
+-        result = -errno;
+@@ -269,3 +212,0 @@
+-        result = -errno;
+-    /* Synchronize directory metadata after releasing the namespace. */
+-    if (published && fsync(directory) < 0 && !result)
+@@ -351,0 +293,2 @@
++    dev_t dev;
++    ino_t ino;
+@@ -392,7 +334,0 @@
+-    /* Shared owners can only introduce names. Every artifact present at entry remains
+-     * visible with the same size for this pass, so a below-quota result is exact there. */
+-    result = acquire_lock(scan_fd, LOCK_SH);
+-    if (result < 0) {
+-        (void)close(scan_fd);
+-        return result;
+-    }
+@@ -410,3 +346 @@
+-    /* A few sparse files can exceed UINT64_MAX even though every size fits in off_t. */
+-    unsigned _BitInt(128) total_bytes = 0;
+-    bool authoritative = false;
++    uint64_t total_bytes = 0;
+@@ -423,3 +357,3 @@
+-        struct stat info;
+-        if (fstatat(directory, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) < 0) {
+-            if (errno == ENOENT)
++        int fd = openat(directory, entry->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++        if (fd < 0) {
++            if (errno == ENOENT || errno == ELOOP)
+@@ -427,0 +362,8 @@
++            break;
++        }
++        struct stat info;
++        int stat_error = fstat(fd, &info) < 0 ? -errno : 0;
++        if (close(fd) < 0 && !stat_error)
++            stat_error = -errno;
++        if (stat_error < 0) {
++            result = stat_error;
+@@ -433,14 +374,0 @@
+-        total_bytes += size;
+-        if (!authoritative) {
+-            if (total_bytes > max_bytes) {
+-                /* The set may have grown, and flock conversion may release the shared lock.
+-                 * Rank the complete current namespace after acquiring exclusive ownership. */
+-                result = acquire_lock(scan_fd, LOCK_EX);
+-                if (result < 0)
+-                    break;
+-                rewinddir(scan);
+-                total_bytes = 0;
+-                authoritative = true;
+-            }
+-            continue;
+-        }
+@@ -461,0 +390,2 @@
++        if (ckd_add(&total_bytes, total_bytes, size))
++            total_bytes = UINT64_MAX;
+@@ -463,0 +394,2 @@
++        slot->dev = info.st_dev;
++        slot->ino = info.st_ino;
+@@ -468,0 +401,2 @@
++    if (closedir(scan) < 0 && !result)
++        result = -errno;
+@@ -476 +410,2 @@
+-            if (unlinkat(directory, e->name, 0) < 0) {
++            struct stat current;
++            if (fstatat(directory, e->name, &current, AT_SYMLINK_NOFOLLOW) < 0) {
+@@ -478 +413 @@
+-                    total_bytes -= e->bytes;
++                    total_bytes = total_bytes > e->bytes ? total_bytes - e->bytes : 0;
+@@ -484 +419,11 @@
+-            total_bytes -= e->bytes;
++            if (current.st_dev != e->dev || current.st_ino != e->ino || !owned_file(&current))
++                continue;
++            if (unlinkat(directory, e->name, 0) < 0) {
++                if (errno == ENOENT) {
++                    total_bytes = total_bytes > e->bytes ? total_bytes - e->bytes : 0;
++                    continue;
++                }
++                result = -errno;
++                break;
++            }
++            total_bytes = total_bytes > e->bytes ? total_bytes - e->bytes : 0;
+@@ -489,5 +434,3 @@
+-    }
+-    if (closedir(scan) < 0 && !result)
+-        result = -errno;
+-    if (files && fsync(directory) < 0 && !result)
+-        result = -errno;
++        if (files && fsync(directory) < 0 && !result)
++            result = -errno;
++    }

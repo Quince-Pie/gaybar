@@ -1,0 +1,123 @@
+/- kdl-version 2
+
+// Zero-boilerplate ambient local time + popup monthly calendar + world clocks.
+// gaybar run examples/datetime.kdl
+schema 1
+
+runtime renderer=skia-software-sdr
+
+theme font_size=14.0 foreground="#eaf0f8" background="#161a22" {
+    font_family "Noto Sans" "Noto Color Emoji"
+}
+
+provider clock module="bundle:modules/datetime.wasm" scope=global start=on-demand {
+    imports bar.calendar
+    grants {
+        time kind=clock {
+            config allocation_bytes="8KiB" timezone=#true locale=#true
+        }
+        frames kind=frame {
+            config allocation_bytes="1MiB" max_bytes="64KiB"
+        }
+    }
+    config sampling=frame work=8 retry_interval="1s" {
+        calendar first_day=locale header_pattern="LLLL yyyy"
+        formats {
+            local pattern="EEE, MMM d · HH:mm:ss z" text_bytes="256B"
+            utc pattern="HH:mm:ss 'UTC'" locale=en-GB zone=UTC text_bytes="256B"
+            tokyo pattern="HH:mm:ss XXX" locale=ja-JP zone="Asia/Tokyo" text_bytes="256B"
+        }
+    }
+}
+
+view calendar_popup layout=column {
+    style background="#1e2430" border_width=1 border_color="#323c4e" border_radius=10 gap=8 {
+        padding 12 14
+    }
+    row {
+        style align=center justify=space-between gap=8
+        text "‹" cursor=pointer {
+            style border_radius=6 {
+                padding 2 8
+            }
+            actions {
+                click provider=clock action=calendar_offset {
+                    args delta=-1
+                }
+            }
+        }
+        text cursor=pointer {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=title fallback=Calendar
+            }
+            style font_weight=600
+            actions {
+                click provider=clock action=calendar_offset {
+                    args offset=0
+                }
+            }
+        }
+        text "›" cursor=pointer {
+            style border_radius=6 {
+                padding 2 8
+            }
+            actions {
+                click provider=clock action=calendar_offset {
+                    args delta=1
+                }
+            }
+        }
+    }
+    grid {
+        style columns=7 column_gap=4 row_gap=4
+        repeat {
+            source provider=clock table=calendar
+            text {
+                source provider=clock table=calendar row=current
+                parts {
+                    - column=label fallback=""
+                }
+                style text_align=center {
+                    (array)features tnum
+                    padding 3 0
+                }
+            }
+        }
+    }
+}
+
+view main layout=row {
+    style gap=24 align=center {
+        padding 0 12
+    }
+    text cursor=pointer {
+        source provider=clock table=local row=0
+        parts {
+            - column=text fallback="—"
+            - stale=" !"
+        }
+        actions {
+            press:272 popup=calendar_popup anchor=auto gravity=auto grab=#true {
+                size 260 240
+            }
+        }
+    }
+    text {
+        source provider=clock table=utc row=0
+        parts {
+            - column=text fallback="—"
+            - stale=" !"
+        }
+    }
+    text {
+        source provider=clock table=tokyo row=0
+        parts {
+            - text="Tokyo "
+            - column=text fallback="—"
+            - stale=" !"
+        }
+    }
+}
+
+output view=main edge=top height=32 exclusive_zone=height color_policy=sdr-managed scale=compositor

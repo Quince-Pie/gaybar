@@ -1,0 +1,748 @@
+/- kdl-version 2
+
+// Flagship multi-monitor Gaybar configuration:
+//   gaybar check examples/gaybar.kdl --output DP-1 --winners
+//   gaybar run examples/gaybar.kdl
+schema 1
+
+runtime {
+    kernel_series "6.18"
+    module_abi 15
+    reactor deferred
+    renderer auto
+    module_failure_domain group
+    share_worker_group #true
+    restart max_attempts=5 initial_backoff="200ms" max_backoff="5s" window="60s"
+}
+
+alias primary DP-1
+
+alias external HDMI-A-1
+
+theme {
+    font_size 13.0
+    font_hinting slight
+    text_antialiasing grayscale
+    background "#141821eb"
+    foreground "#eef2f9"
+    accent "#ab88ff"
+    font_family Inter "Noto Sans" "Noto Color Emoji"
+    tokens {
+        chip_bg "#1e2432e0"
+        chip_border "#2f384e"
+        popup_bg "#171c27fa"
+        hover_bg "#ffffff18"
+        active_bg "#ffffff28"
+        muted "#9aa5bd"
+    }
+}
+
+provider cpu module="bundle:modules/cpu.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/stat" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider memory module="bundle:modules/memory.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="2s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/meminfo" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider music module="bundle:modules/mpd.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config partition=default
+    grants {
+        mpd kind=stream {
+            config connections=3
+        }
+        artwork kind=image-decode {
+            config allocation_bytes="16MiB" worker_bytes="32MiB" files=32 chunk_bytes="32KiB"
+        }
+        frames kind=frame {
+            config allocation_bytes="1MiB" max_bytes="64KiB"
+        }
+        schedule kind=timer
+    }
+}
+
+provider clock module="bundle:modules/datetime.wasm" scope=global start=on-demand {
+    imports bar.calendar
+    grants {
+        time kind=clock {
+            config allocation_bytes="64KiB" timezone=#true locale=#true
+        }
+        changes kind=clock {
+            config allocation_bytes="64KiB" timezone=#true locale=#true
+        }
+        frames kind=frame {
+            config allocation_bytes="1MiB" max_bytes="64KiB"
+        }
+    }
+    config sampling=frame work=8 retry_interval="1s" {
+        calendar first_day=locale header_pattern="LLLL yyyy"
+        formats {
+            local pattern="EEE, MMM d · HH:mm:ss" text_bytes="256B"
+            utc locale=en-GB zone=UTC pattern="HH:mm:ss 'UTC'" text_bytes="256B"
+        }
+    }
+}
+
+provider tray module="bundle:modules/tray.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    limits {
+        memory_pages 512
+        pending_events 32
+        input_bytes "1MiB"
+        output_bytes "1MiB"
+        startup_timeout "40s"
+        call_timeout "5s"
+    }
+    grants {
+        bus kind=bus {
+            config bus=session service=status-notifier menus=#true
+        }
+        schedule kind=timer {
+            config minimum_period="1ms"
+        }
+        pixels kind=image-decode {
+            config allocation_bytes="8MiB" worker_bytes="8MiB" files=128 chunk_bytes="32KiB"
+        }
+    }
+}
+
+view mpd_popup layout=column {
+    style background="${popup_bg}" border_width=1 border_color="${chip_border}" border_radius=10 gap=10 {
+        padding 12 14
+    }
+    row {
+        style gap=12 align=center
+        image {
+            source provider=music table=song row=0
+            config column=artwork representation=auto
+            style width=48 height=48 border_radius=6
+        }
+        column {
+            style flex=1 gap=2 overflow=clip
+            text {
+                source provider=music table=song row=0
+                parts {
+                    - column=title fallback="Not playing"
+                }
+                style font_weight=600 max_lines=1
+            }
+            text {
+                source provider=music table=song row=0
+                parts {
+                    - column=artist fallback="—"
+                    - text=" · "
+                    - column=album fallback="—"
+                }
+                style foreground="${muted}" font_size=12 max_lines=1
+            }
+            text {
+                source provider=music table=player row=0
+                parts {
+                    - column=elapsed_text fallback="00:00"
+                    - text=" / "
+                    - column=duration_text fallback="00:00"
+                    - text=" · Vol "
+                    - column=volume fallback="—"
+                    - text="%"
+                }
+                style font_size=12 foreground="${accent}" {
+                    (array)features tnum
+                }
+            }
+        }
+    }
+    row {
+        style gap=10 align=center justify=space-between
+        text Prev cursor=pointer {
+            style background="${chip_bg}" border_radius=6 transition_duration="75ms" {
+                padding 4 10
+                hover background="${hover_bg}"
+                active background="${active_bg}"
+                (array)transition_property background
+            }
+            actions {
+                click provider=music action=previous {
+                    source provider=music table=player row=0
+                    args {
+                        session @cell=session
+                        connection @cell=connection
+                    }
+                }
+            }
+        }
+        text "Play/Pause" cursor=pointer {
+            style background="${chip_bg}" border_radius=6 transition_duration="75ms" {
+                padding 4 10
+                hover background="${hover_bg}"
+                active background="${active_bg}"
+                (array)transition_property background
+            }
+            actions {
+                click provider=music action=toggle {
+                    source provider=music table=player row=0
+                    args {
+                        session @cell=session
+                        connection @cell=connection
+                    }
+                }
+            }
+        }
+        text Next cursor=pointer {
+            style background="${chip_bg}" border_radius=6 transition_duration="75ms" {
+                padding 4 10
+                hover background="${hover_bg}"
+                active background="${active_bg}"
+                (array)transition_property background
+            }
+            actions {
+                click provider=music action=next {
+                    source provider=music table=player row=0
+                    args {
+                        session @cell=session
+                        connection @cell=connection
+                    }
+                }
+            }
+        }
+    }
+}
+
+view calendar_popup layout=column {
+    style {
+        height max-content
+        background "${popup_bg}"
+        border_width 1
+        border_color "${chip_border}"
+        border_radius 10
+        gap 8
+        padding 12 14
+    }
+    row {
+        style align=center justify=space-between gap=8
+        text "‹" cursor=pointer {
+            style background="${chip_bg}" border_radius=6 transition_duration="75ms" {
+                padding 2 8
+                hover background="${hover_bg}"
+                active background="${active_bg}"
+                (array)transition_property background
+            }
+            actions {
+                click provider=clock action=calendar_offset {
+                    args delta=-1
+                }
+            }
+        }
+        text cursor=pointer {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=title fallback=Calendar
+            }
+            style font_weight=600 border_radius=6 transition_duration="75ms" {
+                padding 2 8
+                hover background="${hover_bg}"
+                active background="${active_bg}"
+                (array)transition_property background
+            }
+            actions {
+                click provider=clock action=calendar_offset {
+                    args offset=0
+                }
+            }
+        }
+        text "›" cursor=pointer {
+            style background="${chip_bg}" border_radius=6 transition_duration="75ms" {
+                padding 2 8
+                hover background="${hover_bg}"
+                active background="${active_bg}"
+                (array)transition_property background
+            }
+            actions {
+                click provider=clock action=calendar_offset {
+                    args delta=1
+                }
+            }
+        }
+    }
+    grid {
+        style columns=7 column_gap=4 row_gap=4
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_0 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_1 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_2 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_3 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_4 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_5 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+        text {
+            source provider=clock table=calendar_header row=0
+            parts {
+                - column=weekday_6 fallback=""
+            }
+            style foreground="${muted}" font_size=11 text_align=center
+        }
+    }
+    grid {
+        style columns=7 column_gap=4 row_gap=4
+        repeat {
+            source provider=clock table=calendar
+            column {
+                text when=is_today {
+                    source provider=clock table=calendar row=current
+                    parts {
+                        - column=label fallback=""
+                    }
+                    style background="${accent}" foreground="#11151f" font_weight=700 border_radius=6 text_align=center {
+                        (array)features tnum
+                        padding 3 0
+                    }
+                }
+                text when=regular_in_month {
+                    source provider=clock table=calendar row=current
+                    parts {
+                        - column=label fallback=""
+                    }
+                    style foreground="${foreground}" border_radius=6 text_align=center transition_duration="75ms" {
+                        (array)features tnum
+                        padding 3 0
+                        hover background="${hover_bg}"
+                        (array)transition_property background
+                    }
+                }
+                text when=out_of_month {
+                    source provider=clock table=calendar row=current
+                    parts {
+                        - column=label fallback=""
+                    }
+                    style foreground="${muted}" opacity=0.4 border_radius=6 text_align=center {
+                        (array)features tnum
+                        padding 3 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+view tray_menu_popup layout=scroll {
+    style {
+        width max-content
+        height max-content
+        min_width 152
+        max_width 320
+        max_height 380
+        background "${popup_bg}"
+        border_width 1
+        border_color "${chip_border}"
+        border_radius 9
+        overflow scroll
+        padding 5 5
+    }
+    column {
+        style gap=2
+        repeat {
+            source provider=tray table=menu_items
+            column {
+                row when=is_separator {
+                    style height=1 background="${chip_border}" {
+                        margin 3 6
+                    }
+                    (array)children
+                }
+                row when=interactive cursor=pointer {
+                    style align=center gap=8 border_radius=5 transition_duration="75ms" {
+                        padding 5 9
+                        hover background="${hover_bg}"
+                        active background="${active_bg}"
+                        (array)transition_property background
+                    }
+                    actions {
+                        click provider=tray action=menu-click close_popup=closes_menu {
+                            source provider=tray table=menu_items row=current
+                            args close=#true {
+                                registration {
+                                    @cell field=registration {
+                                        source provider=tray table=menu row=0
+                                    }
+                                }
+                                id @cell=id
+                                revision @cell=revision
+                            }
+                        }
+                    }
+                    image {
+                        when field=has_icons {
+                            source provider=tray table=menu row=0
+                        }
+                        source provider=tray table=menu_items row=current
+                        config column=icon representation=auto
+                        style width=16 height=16
+                    }
+                    text {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=display_label fallback="—"
+                        }
+                        style flex=1 max_lines=1
+                    }
+                    text when=shortcut {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=shortcut fallback=""
+                        }
+                        style foreground="${muted}" font_size=11
+                    }
+                    text when=has_submenu {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=submenu_arrow fallback=""
+                        }
+                        style foreground="${muted}" font_size=11
+                    }
+                }
+                row when=disabled_item cursor=default {
+                    style align=center gap=8 opacity=0.45 {
+                        padding 5 9
+                    }
+                    image {
+                        when field=has_icons {
+                            source provider=tray table=menu row=0
+                        }
+                        source provider=tray table=menu_items row=current
+                        config column=icon representation=auto
+                        style width=16 height=16
+                    }
+                    text {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=display_label fallback="—"
+                        }
+                        style flex=1 max_lines=1
+                    }
+                    text when=shortcut {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=shortcut fallback=""
+                        }
+                        style foreground="${muted}" font_size=11
+                    }
+                }
+            }
+        }
+    }
+}
+
+view tray_item layout=row cursor=pointer {
+    style align=center gap=4 border_radius=6 transition_duration="120ms" {
+        padding 2 6
+        hover background="${hover_bg}"
+        active background="${active_bg}"
+        transition_property background opacity
+    }
+    actions {
+        wheel provider=tray action=scroll {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                axis @event=axis
+                delta @event=value
+            }
+        }
+        primary-press popup=tray_menu_popup row=current size=auto anchor=auto gravity=auto grab=#true {
+            when field=primary_opens_menu {
+                source provider=tray table=tray_items row=current
+            }
+            ready_when field=ready {
+                source provider=tray table=menu row=0
+            }
+            open_while field=open {
+                source provider=tray table=menu row=0
+            }
+            on_open provider=tray action=menu-open {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                    x @event=screen_x
+                    y @event=screen_y
+                    token @event=activation_token
+                }
+            }
+            on_close provider=tray action=menu-close {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                }
+            }
+        }
+        click provider=tray action=activate {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                x @event=screen_x
+                y @event=screen_y
+                token @event=activation_token
+            }
+        }
+        middle-click provider=tray action=secondary-activate {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                x @event=screen_x
+                y @event=screen_y
+                token @event=activation_token
+            }
+        }
+        secondary-press popup=tray_menu_popup row=current size=auto anchor=auto gravity=auto grab=#true {
+            when field=has_menu {
+                source provider=tray table=tray_items row=current
+            }
+            ready_when field=ready {
+                source provider=tray table=menu row=0
+            }
+            open_while field=open {
+                source provider=tray table=menu row=0
+            }
+            on_open provider=tray action=menu-open {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                    x @event=screen_x
+                    y @event=screen_y
+                    token @event=activation_token
+                }
+            }
+            on_close provider=tray action=menu-close {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                }
+            }
+        }
+        secondary-click provider=tray action=context-menu {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                x @event=screen_x
+                y @event=screen_y
+                token @event=activation_token
+            }
+        }
+    }
+    image {
+        source provider=tray table=tray_items row=current
+        config column=icon_pixmap representation=auto
+        style width=16 height=16
+    }
+}
+
+view main layout=row {
+    style align=center gap=10 role=bar label="Primary status bar" {
+        padding 0 12
+    }
+    row {
+        style {
+            align center
+            gap 8
+            background "${chip_bg}"
+            border_width 1
+            border_color "${chip_border}"
+            border_radius 7
+            padding 3 10
+        }
+        text {
+            source provider=cpu table=cpu row=0
+            parts {
+                - text="CPU "
+                - column=busy format=percent precision=0 fallback="—"
+            }
+            style {
+                (array)features tnum
+            }
+        }
+        text {
+            source provider=memory table=summary row=0
+            parts {
+                - text="RAM "
+                - column=used format=iec fallback="—"
+            }
+            style {
+                (array)features tnum
+            }
+        }
+    }
+    row cursor=pointer {
+        style {
+            flex 1
+            min_width 120
+            align center
+            gap 8
+            background "${chip_bg}"
+            border_width 1
+            border_color "${chip_border}"
+            border_radius 7
+            overflow clip
+            transition_duration "75ms"
+            padding 3 10
+            hover background="${hover_bg}"
+            active background="${active_bg}"
+            (array)transition_property background
+        }
+        actions {
+            primary-press popup=mpd_popup anchor=auto gravity=auto grab=#true {
+                size 340 132
+            }
+        }
+        image {
+            source provider=music table=song row=0
+            config column=artwork representation=auto
+            style width=18 height=18 border_radius=4
+        }
+        text {
+            source provider=music table=song row=0
+            parts {
+                - column=artist fallback=MPD
+                - text=" — "
+                - column=title fallback=Idle
+            }
+            style flex=1 max_lines=1
+        }
+        text {
+            source provider=music table=player row=0
+            parts {
+                - column=elapsed_text fallback=""
+            }
+            style foreground="${accent}" {
+                (array)features tnum
+            }
+        }
+    }
+    row {
+        style align=center gap=4
+        repeat {
+            source provider=tray table=tray_items
+            use tray_item
+        }
+    }
+    text cursor=pointer {
+        source provider=clock table=local row=0
+        parts {
+            - column=text fallback="—"
+            - stale=" !"
+        }
+        style {
+            background "${chip_bg}"
+            border_width 1
+            border_color "${chip_border}"
+            border_radius 7
+            transition_duration "75ms"
+            (array)features tnum
+            padding 3 10
+            hover background="${hover_bg}"
+            active background="${active_bg}"
+            (array)transition_property background
+        }
+        actions {
+            primary-press popup=calendar_popup anchor=auto gravity=auto grab=#true {
+                size 280 auto
+            }
+        }
+    }
+}
+
+view secondary layout=row {
+    style align=center justify=space-between gap=12 {
+        padding 0 12
+    }
+    text {
+        source provider=music table=song row=0
+        parts {
+            - column=artist fallback=MPD
+            - text=" — "
+            - column=title fallback=Idle
+        }
+        style flex=1 max_lines=1
+    }
+    text {
+        source provider=clock table=utc row=0
+        parts {
+            - column=text fallback="—"
+        }
+        style {
+            (array)features tnum
+        }
+    }
+}
+
+output {
+    edge top
+    layer top
+    height 32.0
+    exclusive_zone auto
+    view main
+    keyboard none
+    color_policy auto
+    scale compositor
+    match name="*"
+}
+
+output height=36.0 view=main migration=fallback {
+    match alias=primary
+    style font_size=14.0
+}
+
+output edge=bottom height=28.0 view=secondary {
+    match alias=external
+    autohide enabled=#true reveal_delay="80ms" hide_delay="500ms"
+}

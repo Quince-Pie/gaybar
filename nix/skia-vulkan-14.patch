@@ -1,0 +1,466 @@
+diff -ruN a/include/gpu/graphite/BackendSemaphore.h b/include/gpu/graphite/BackendSemaphore.h
+--- a/include/gpu/graphite/BackendSemaphore.h	2026-11-30 11:31:48.163513024 -0600
++++ b/include/gpu/graphite/BackendSemaphore.h	2026-11-30 11:32:19.154613061 -0600
+@@ -39,7 +39,7 @@
+     // Size determined by looking at the BackendSemaphoreData subclasses, then
+     // guessing-and-checking. Compiler will complain if this is too small - in that case, just
+     // increase the number.
+-    inline constexpr static size_t kMaxSubclassSize = 24;
++    inline constexpr static size_t kMaxSubclassSize = 32;
+     using AnyBackendSemaphoreData = SkAnySubclass<BackendSemaphoreData, kMaxSubclassSize>;
+ 
+     template <typename SomeBackendSemaphoreData>
+diff -ruN a/include/gpu/graphite/vk/VulkanGraphiteTypes.h b/include/gpu/graphite/vk/VulkanGraphiteTypes.h
+--- a/include/gpu/graphite/vk/VulkanGraphiteTypes.h	2026-11-30 11:31:48.166330150 -0600
++++ b/include/gpu/graphite/vk/VulkanGraphiteTypes.h	2026-11-30 11:32:20.230645164 -0600
+@@ -95,8 +95,13 @@
+ 
+ namespace BackendSemaphores {
+ SK_API BackendSemaphore MakeVulkan(VkSemaphore);
++SK_API BackendSemaphore MakeVulkanTimeline(VkSemaphore,
++                                           uint64_t timelineValue,
++                                           VkPipelineStageFlags2 stageMask = 0);
+ 
+ SK_API VkSemaphore GetVkSemaphore(const BackendSemaphore&);
++SK_API uint64_t GetVkSemaphoreTimelineValue(const BackendSemaphore&);
++SK_API VkPipelineStageFlags2 GetVkSemaphoreStageMask(const BackendSemaphore&);
+ }  // namespace BackendSemaphores
+ 
+ }  // namespace skgpu::graphite
+diff -ruN a/src/gpu/graphite/Caps.cpp b/src/gpu/graphite/Caps.cpp
+--- a/src/gpu/graphite/Caps.cpp	2026-11-30 11:31:48.196282310 -0600
++++ b/src/gpu/graphite/Caps.cpp	2026-11-30 11:32:56.349717100 -0600
+@@ -208,6 +208,14 @@
+                              /*allowProtected=*/true);
+ }
+ 
++bool Caps::isHostCopyable(const TextureInfo& info) const {
++    return this->isSupported(info, TextureUsage::kHostCopy,
++                             /*allowMSAA=*/false,
++                             /*allowExternal=*/false,
++                             /*allowCompressed=*/true,
++                             /*allowProtected=*/false);
++}
++
+ bool Caps::isStorage(const TextureInfo& info) const {
+     return this->isSupported(info, TextureUsage::kStorage,
+                              /*allowMSAA=*/false,
+diff -ruN a/src/gpu/graphite/Caps.h b/src/gpu/graphite/Caps.h
+--- a/src/gpu/graphite/Caps.h	2026-11-30 11:31:48.193120889 -0600
++++ b/src/gpu/graphite/Caps.h	2026-11-30 11:32:55.495691879 -0600
+@@ -223,6 +223,8 @@
+     bool isCopyableDst(const TextureInfo&) const;
+     // If true, the texture can be used as a storage texture in compute shaders.
+     bool isStorage(const TextureInfo&) const;
++    // If true, the texture can be uploaded directly from host memory via Host Image Copy.
++    bool isHostCopyable(const TextureInfo&) const;
+ 
+      /**
+      * Backends can optionally override this method to return meaningful sampler conversion info.
+diff -ruN a/src/gpu/graphite/TextureUtils.cpp b/src/gpu/graphite/TextureUtils.cpp
+--- a/src/gpu/graphite/TextureUtils.cpp	2026-11-30 11:31:48.199354863 -0600
++++ b/src/gpu/graphite/TextureUtils.cpp	2026-11-30 11:32:57.362747010 -0600
+@@ -306,6 +306,9 @@
+     if (!proxy) {
+         return {};
+     }
++    if (caps->isHostCopyable(textureInfo) && !proxy->isInstantiated()) {
++        (void)proxy->instantiate(recorder->priv().resourceProvider());
++    }
+ 
+     const TextureFormat format = proxy->format();
+     SkASSERT(AreColorTypeAndFormatCompatible(ct, format));
+diff -ruN a/src/gpu/graphite/vk/VulkanBackendSemaphore.cpp b/src/gpu/graphite/vk/VulkanBackendSemaphore.cpp
+--- a/src/gpu/graphite/vk/VulkanBackendSemaphore.cpp	2026-11-30 11:31:48.169050472 -0600
++++ b/src/gpu/graphite/vk/VulkanBackendSemaphore.cpp	2026-11-30 11:32:21.243675379 -0600
+@@ -16,21 +16,30 @@
+ 
+ class VulkanBackendSemaphoreData final : public BackendSemaphoreData {
+ public:
+-    VulkanBackendSemaphoreData(VkSemaphore sem) : fVkSemaphore(sem) {}
++    VulkanBackendSemaphoreData(VkSemaphore sem,
++                               uint64_t timelineValue = 0,
++                               VkPipelineStageFlags2 stageMask = 0)
++            : fVkSemaphore(sem)
++            , fTimelineValue(timelineValue)
++            , fStageMask(stageMask) {}
+ 
+ #if defined(SK_DEBUG)
+     skgpu::BackendApi type() const override { return skgpu::BackendApi::kVulkan; }
+ #endif
+ 
+     VkSemaphore semaphore() const { return fVkSemaphore; }
++    uint64_t timelineValue() const { return fTimelineValue; }
++    VkPipelineStageFlags2 stageMask() const { return fStageMask; }
+ 
+ private:
+     VkSemaphore fVkSemaphore;
++    uint64_t fTimelineValue;
++    VkPipelineStageFlags2 fStageMask;
+ 
+     void copyTo(AnyBackendSemaphoreData& dstData) const override {
+         // Don't assert that dstData has a Vulkan type() because it could be
+         // uninitialized and that assert would fail.
+-        dstData.emplace<VulkanBackendSemaphoreData>(fVkSemaphore);
++        dstData.emplace<VulkanBackendSemaphoreData>(fVkSemaphore, fTimelineValue, fStageMask);
+     }
+ };
+ 
+@@ -45,6 +54,14 @@
+     return BackendSemaphorePriv::Make(skgpu::BackendApi::kVulkan, VulkanBackendSemaphoreData(sem));
+ }
+ 
++BackendSemaphore MakeVulkanTimeline(VkSemaphore sem,
++                                    uint64_t timelineValue,
++                                    VkPipelineStageFlags2 stageMask) {
++    return BackendSemaphorePriv::Make(
++            skgpu::BackendApi::kVulkan,
++            VulkanBackendSemaphoreData(sem, timelineValue, stageMask));
++}
++
+ VkSemaphore GetVkSemaphore(const BackendSemaphore& sem) {
+     if (!sem.isValid() || sem.backend() != skgpu::BackendApi::kVulkan) {
+         return VK_NULL_HANDLE;
+@@ -54,6 +71,24 @@
+     return vkData->semaphore();
+ }
+ 
++uint64_t GetVkSemaphoreTimelineValue(const BackendSemaphore& sem) {
++    if (!sem.isValid() || sem.backend() != skgpu::BackendApi::kVulkan) {
++        return 0;
++    }
++    const VulkanBackendSemaphoreData* vkData = get_and_cast_data(sem);
++    SkASSERT(vkData);
++    return vkData->timelineValue();
++}
++
++VkPipelineStageFlags2 GetVkSemaphoreStageMask(const BackendSemaphore& sem) {
++    if (!sem.isValid() || sem.backend() != skgpu::BackendApi::kVulkan) {
++        return 0;
++    }
++    const VulkanBackendSemaphoreData* vkData = get_and_cast_data(sem);
++    SkASSERT(vkData);
++    return vkData->stageMask();
++}
++
+ }  // namespace BackendSemaphores
+ 
+ }  // namespace skgpu::graphite
+diff -ruN a/src/gpu/graphite/vk/VulkanCaps.cpp b/src/gpu/graphite/vk/VulkanCaps.cpp
+--- a/src/gpu/graphite/vk/VulkanCaps.cpp	2026-11-30 11:31:48.181075235 -0600
++++ b/src/gpu/graphite/vk/VulkanCaps.cpp	2026-11-30 11:32:54.363658438 -0600
+@@ -221,6 +221,8 @@
+     fSupportsYcbcrConversion = enabledFeatures.fSamplerYcbcrConversion;
+     fSupportsDeviceFaultInfo = enabledFeatures.fDeviceFault;
+     fSupportsFrameBoundary = enabledFeatures.fFrameBoundary;
++    fSupportsExternalMemoryAcquireUnmodified =
++            extensions->hasExtension(VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME, 1);
+ 
+     fSupportsPipelineCreationCacheControl = enabledFeatures.fPipelineCreationCacheControl;
+     fSupportsPipelineProtectedAccess = enabledFeatures.fPipelineProtectedAccess;
+@@ -557,10 +559,10 @@
+         // pCopyDstLayouts respectively.  The GENERAL layout is required to be found in both.  Skia
+         // has two use cases for this function; initialization (UNDEFINED->GENERAL) and after
+         // texture updates (GENERAL->SHADER_READ_ONLY, per Recorder::update*BackendTexture).
+-        props->fHicHasShaderReadOnlyDstLayout = std::find(
+-                props->fHic.pCopyDstLayouts,
+-                SK_UNSAFE_TODO(props->fHic.pCopyDstLayouts + props->fHic.copyDstLayoutCount),
+-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        const VkImageLayout* first = props->fHic.pCopyDstLayouts;
++        const VkImageLayout* end = SK_UNSAFE_TODO(first + props->fHic.copyDstLayoutCount);
++        props->fHicHasShaderReadOnlyDstLayout =
++                std::find(first, end, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != end;
+     }
+ 
+     // If this field is not filled, driver bug workarounds won't work correctly. It should always
+diff -ruN a/src/gpu/graphite/vk/VulkanCaps.h b/src/gpu/graphite/vk/VulkanCaps.h
+--- a/src/gpu/graphite/vk/VulkanCaps.h	2026-11-30 11:31:48.178270022 -0600
++++ b/src/gpu/graphite/vk/VulkanCaps.h	2026-11-30 11:32:52.638607459 -0600
+@@ -93,6 +93,10 @@
+ 
+     bool supportsFrameBoundary() const { return fSupportsFrameBoundary; }
+ 
++    bool supportsExternalMemoryAcquireUnmodified() const {
++        return fSupportsExternalMemoryAcquireUnmodified;
++    }
++
+     bool supportsPipelineCreationCacheControl() const {
+         return fSupportsPipelineCreationCacheControl;
+     }
+@@ -232,6 +236,7 @@
+     bool fSupportsRasterizationOrderColorAttachmentAccess = false;
+     bool fIsInputAttachmentReadCoherent = false;
+     bool fSupportsFrameBoundary = false;
++    bool fSupportsExternalMemoryAcquireUnmodified = false;
+     bool fSupportsPipelineCreationCacheControl = false;
+     bool fSupportsPipelineProtectedAccess = false;
+     bool fOcclusionQueryPrecise = false;
+diff -ruN a/src/gpu/graphite/vk/VulkanCommandBuffer.cpp b/src/gpu/graphite/vk/VulkanCommandBuffer.cpp
+--- a/src/gpu/graphite/vk/VulkanCommandBuffer.cpp	2026-11-30 11:31:48.187491547 -0600
++++ b/src/gpu/graphite/vk/VulkanCommandBuffer.cpp	2026-11-30 11:34:02.836663370 -0600
+@@ -376,7 +376,18 @@
+     for (size_t i = 0; i < numWaitSemaphores; ++i) {
+         auto& semaphore = SK_UNSAFE_TODO(waitSemaphores[i]);
+         if (semaphore.isValid() && semaphore.backend() == BackendApi::kVulkan) {
+-            fWaitSemaphores.push_back(BackendSemaphores::GetVkSemaphore(semaphore));
++            VkPipelineStageFlags2 stage = BackendSemaphores::GetVkSemaphoreStageMask(semaphore);
++            if (!stage) {
++                stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
++                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++                        VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++            }
++            VkSemaphoreSubmitInfo info = {};
++            info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++            info.semaphore = BackendSemaphores::GetVkSemaphore(semaphore);
++            info.value = BackendSemaphores::GetVkSemaphoreTimelineValue(semaphore);
++            info.stageMask = stage;
++            fWaitSemaphores.push_back(info);
+         }
+     }
+ }
+@@ -391,7 +402,16 @@
+     for (size_t i = 0; i < numSignalSemaphores; ++i) {
+         auto& semaphore = SK_UNSAFE_TODO(signalSemaphores[i]);
+         if (semaphore.isValid() && semaphore.backend() == BackendApi::kVulkan) {
+-            fSignalSemaphores.push_back(BackendSemaphores::GetVkSemaphore(semaphore));
++            VkPipelineStageFlags2 stage = BackendSemaphores::GetVkSemaphoreStageMask(semaphore);
++            if (!stage) {
++                stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++            }
++            VkSemaphoreSubmitInfo info = {};
++            info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++            info.semaphore = BackendSemaphores::GetVkSemaphore(semaphore);
++            info.value = BackendSemaphores::GetVkSemaphoreTimelineValue(semaphore);
++            info.stageMask = stage;
++            fSignalSemaphores.push_back(info);
+         }
+     }
+ }
+@@ -523,15 +543,70 @@
+                                 VkQueue queue,
+                                 VkFence fence,
+                                 uint32_t waitCount,
+-                                const VkSemaphore* waitSemaphores,
+-                                const VkPipelineStageFlags* waitStages,
++                                const VkSemaphoreSubmitInfo* waitSemaphores,
+                                 uint32_t commandBufferCount,
+                                 const VkCommandBuffer* commandBuffers,
+                                 uint32_t signalCount,
+-                                const VkSemaphore* signalSemaphores,
++                                const VkSemaphoreSubmitInfo* signalSemaphores,
+                                 Protected protectedContext,
+                                 MarkFrameBoundary markFrameBoundary,
+                                 uint64_t frameID) {
++    VkFrameBoundaryEXT frameBoundary;
++    bool useFrameBoundary = markFrameBoundary == MarkFrameBoundary::kYes &&
++                            sharedContext->vulkanCaps().supportsFrameBoundary();
++    if (useFrameBoundary) {
++        SK_UNSAFE_TODO(memset(&frameBoundary, 0, sizeof(VkFrameBoundaryEXT)));
++        frameBoundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
++        frameBoundary.flags = VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
++        frameBoundary.frameID = frameID;
++    }
++
++    if (sharedContext->interface()->fFunctions.fQueueSubmit2 != nullptr) {
++        TArray<VkCommandBufferSubmitInfo> cmdInfos(commandBufferCount);
++        for (uint32_t i = 0; i < commandBufferCount; ++i) {
++            VkCommandBufferSubmitInfo ci = {};
++            ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
++            ci.commandBuffer = SK_UNSAFE_TODO(commandBuffers[i]);
++            cmdInfos.push_back(ci);
++        }
++        VkSubmitInfo2 submitInfo2 = {};
++        submitInfo2.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++        submitInfo2.flags =
++                (protectedContext == Protected::kYes) ? VK_SUBMIT_PROTECTED_BIT : 0;
++        submitInfo2.waitSemaphoreInfoCount = waitCount;
++        submitInfo2.pWaitSemaphoreInfos = waitSemaphores;
++        submitInfo2.commandBufferInfoCount = commandBufferCount;
++        submitInfo2.pCommandBufferInfos = cmdInfos.data();
++        submitInfo2.signalSemaphoreInfoCount = signalCount;
++        submitInfo2.pSignalSemaphoreInfos = signalSemaphores;
++        if (useFrameBoundary) {
++            AddToPNextChain(&submitInfo2, &frameBoundary);
++        }
++        VkResult result;
++        VULKAN_CALL_RESULT(sharedContext, result, QueueSubmit2(queue, 1, &submitInfo2, fence));
++        return result;
++    }
++
++    TArray<VkSemaphore> rawWaits(waitCount);
++    TArray<VkPipelineStageFlags> rawWaitStages(waitCount);
++    TArray<uint64_t> waitValues(waitCount);
++    bool anyTimeline = false;
++    for (uint32_t i = 0; i < waitCount; ++i) {
++        const auto& w = SK_UNSAFE_TODO(waitSemaphores[i]);
++        rawWaits.push_back(w.semaphore);
++        rawWaitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++        waitValues.push_back(w.value);
++        anyTimeline |= (w.value != 0);
++    }
++    TArray<VkSemaphore> rawSignals(signalCount);
++    TArray<uint64_t> signalValues(signalCount);
++    for (uint32_t i = 0; i < signalCount; ++i) {
++        const auto& s = SK_UNSAFE_TODO(signalSemaphores[i]);
++        rawSignals.push_back(s.semaphore);
++        signalValues.push_back(s.value);
++        anyTimeline |= (s.value != 0);
++    }
++
+     VkSubmitInfo submitInfo = {};
+     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+ 
+@@ -543,25 +618,27 @@
+         AddToPNextChain(&submitInfo, &protectedSubmitInfo);
+     }
+ 
++    VkTimelineSemaphoreSubmitInfo timelineInfo = {};
++    if (anyTimeline) {
++        timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
++        timelineInfo.waitSemaphoreValueCount = waitCount;
++        timelineInfo.pWaitSemaphoreValues = waitValues.data();
++        timelineInfo.signalSemaphoreValueCount = signalCount;
++        timelineInfo.pSignalSemaphoreValues = signalValues.data();
++        AddToPNextChain(&submitInfo, &timelineInfo);
++    }
+ 
+-    VkFrameBoundaryEXT frameBoundary;
+-    if (markFrameBoundary == MarkFrameBoundary::kYes &&
+-        sharedContext->vulkanCaps().supportsFrameBoundary()) {
+-        SK_UNSAFE_TODO(memset(&frameBoundary, 0, sizeof(VkFrameBoundaryEXT)));
+-        frameBoundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
+-        frameBoundary.flags = VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
+-        frameBoundary.frameID = frameID;
+-
++    if (useFrameBoundary) {
+         AddToPNextChain(&submitInfo, &frameBoundary);
+     }
+ 
+     submitInfo.waitSemaphoreCount = waitCount;
+-    submitInfo.pWaitSemaphores = waitSemaphores;
+-    submitInfo.pWaitDstStageMask = waitStages;
++    submitInfo.pWaitSemaphores = rawWaits.data();
++    submitInfo.pWaitDstStageMask = rawWaitStages.data();
+     submitInfo.commandBufferCount = commandBufferCount;
+     submitInfo.pCommandBuffers = commandBuffers;
+     submitInfo.signalSemaphoreCount = signalCount;
+-    submitInfo.pSignalSemaphores = signalSemaphores;
++    submitInfo.pSignalSemaphores = rawSignals.data();
+ 
+     VkResult result;
+     VULKAN_CALL_RESULT(sharedContext, result, QueueSubmit(queue, 1, &submitInfo, fence));
+@@ -592,19 +669,11 @@
+         SkASSERT(fSubmitFence != VK_NULL_HANDLE);
+     }
+ 
+-    int waitCount = fWaitSemaphores.size();
+-    TArray<VkPipelineStageFlags> vkWaitStages(waitCount);
+-    for (int i = 0; i < waitCount; ++i) {
+-        vkWaitStages.push_back(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+-                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+-    }
+-
+     VkResult submitResult = submit_to_queue(fSharedContext,
+                                             queue,
+                                             includeFence ? fSubmitFence : VK_NULL_HANDLE,
+-                                            waitCount,
++                                            fWaitSemaphores.size(),
+                                             fWaitSemaphores.data(),
+-                                            vkWaitStages.data(),
+                                             /*commandBufferCount*/ 1,
+                                             &fPrimaryCommandBuffer,
+                                             fSignalSemaphores.size(),
+@@ -2433,6 +2502,23 @@
+         //  SkASSERT(!this->isWrapped());
+         SkASSERT(fSrcStageMask && fDstStageMask);
+ 
++        static constexpr VkExternalMemoryAcquireUnmodifiedEXT kAcquireUnmodified = {
++            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXT,
++            nullptr,
++            VK_TRUE,
++        };
++        if (fSharedContext->vulkanCaps().supportsExternalMemoryAcquireUnmodified()) {
++            for (int i = 0; i < fImageBarriers.size(); ++i) {
++                auto& b = fImageBarriers[i];
++                if (b.pNext == nullptr &&
++                    b.srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT &&
++                    b.dstQueueFamilyIndex != VK_QUEUE_FAMILY_FOREIGN_EXT &&
++                    b.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
++                    b.pNext = &kAcquireUnmodified;
++                }
++            }
++        }
++
+         VkDependencyFlags dependencyFlags = fBarriersByRegion ? VK_DEPENDENCY_BY_REGION_BIT : 0;
+         VULKAN_CALL(fSharedContext->interface(),
+                     CmdPipelineBarrier(fPrimaryCommandBuffer, fSrcStageMask, fDstStageMask,
+diff -ruN a/src/gpu/graphite/vk/VulkanCommandBuffer.h b/src/gpu/graphite/vk/VulkanCommandBuffer.h
+--- a/src/gpu/graphite/vk/VulkanCommandBuffer.h	2026-11-30 11:31:48.184316068 -0600
++++ b/src/gpu/graphite/vk/VulkanCommandBuffer.h	2026-11-30 11:34:00.086583515 -0600
+@@ -213,8 +213,8 @@
+     VkFence fSubmitFence = VK_NULL_HANDLE;
+ 
+     // Current semaphores
+-    skia_private::STArray<1, VkSemaphore> fWaitSemaphores;
+-    skia_private::STArray<1, VkSemaphore> fSignalSemaphores;
++    skia_private::STArray<2, VkSemaphoreSubmitInfo> fWaitSemaphores;
++    skia_private::STArray<2, VkSemaphoreSubmitInfo> fSignalSemaphores;
+ 
+     // Tracking of memory barriers so that we can submit them all in a batch together.
+     skia_private::STArray<1, VkBufferMemoryBarrier> fBufferBarriers;
+diff -ruN a/src/gpu/vk/VulkanInterface.cpp b/src/gpu/vk/VulkanInterface.cpp
+--- a/src/gpu/vk/VulkanInterface.cpp	2026-11-30 11:31:48.175420054 -0600
++++ b/src/gpu/vk/VulkanInterface.cpp	2026-11-30 11:32:50.899556043 -0600
+@@ -261,6 +261,13 @@
+         ACQUIRE_PROC_SUFFIX(GetDeviceFaultInfo, EXT, VK_NULL_HANDLE, device);
+     }
+ 
++    // Functions for VK_KHR_synchronization2 or Vulkan 1.3
++    if (physicalDeviceVersion >= VK_API_VERSION_1_3) {
++        ACQUIRE_PROC(QueueSubmit2, VK_NULL_HANDLE, device);
++    } else if (extensions->hasExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, 1)) {
++        ACQUIRE_PROC_SUFFIX(QueueSubmit2, KHR, VK_NULL_HANDLE, device);
++    }
++
+     // Functions for VK_EXT_host_image_copy or Vulkan 1.4
+     if (physicalDeviceVersion >= VK_API_VERSION_1_4) {
+         ACQUIRE_PROC(TransitionImageLayout, VK_NULL_HANDLE, device);
+@@ -506,6 +513,14 @@
+             RETURN_FALSE_INTERFACE
+         }
+     }
++
++    // Functions for VK_KHR_synchronization2 or Vulkan 1.3
++    if (physicalDeviceVersion >= VK_API_VERSION_1_3 ||
++        extensions->hasExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, 1)) {
++        if (nullptr == fFunctions.fQueueSubmit2) {
++            RETURN_FALSE_INTERFACE
++        }
++    }
+ 
+     // Functions for VK_EXT_host_image_copy or Vulkan 1.4
+     if (physicalDeviceVersion >= VK_API_VERSION_1_4 ||
+diff -ruN a/src/gpu/vk/VulkanInterface.h b/src/gpu/vk/VulkanInterface.h
+--- a/src/gpu/vk/VulkanInterface.h	2026-11-30 11:31:48.172316362 -0600
++++ b/src/gpu/vk/VulkanInterface.h	2026-11-30 11:32:22.383709370 -0600
+@@ -253,6 +253,9 @@
+         // Functions for VK_EXT_device_fault
+         VkPtr<PFN_vkGetDeviceFaultInfoEXT> fGetDeviceFaultInfo;
+ 
++        // Functions for VK_KHR_synchronization2 or Vulkan 1.3
++        VkPtr<PFN_vkQueueSubmit2> fQueueSubmit2;
++
+         // Functions for VK_EXT_host_image_copy or Vulkan 1.4
+         // vkCopyImageToImage and vkCopyImageToMemory are not used by Skia.
+         VkPtr<PFN_vkTransitionImageLayout> fTransitionImageLayout;
+diff -ruN a/src/gpu/vk/VulkanPreferredFeatures.cpp b/src/gpu/vk/VulkanPreferredFeatures.cpp
+--- a/src/gpu/vk/VulkanPreferredFeatures.cpp	2026-11-30 11:31:48.190176360 -0600
++++ b/src/gpu/vk/VulkanPreferredFeatures.cpp	2026-11-30 11:32:24.246764896 -0600
+@@ -763,6 +763,7 @@
+     toEnable.fExtendedDynamicState2 = fExtendedDynamicState2.sType != 0;
+     toEnable.fVertexInputDynamicState = fVertexInputDynamicState.sType != 0;
+     toEnable.fGraphicsPipelineLibrary = fGraphicsPipelineLibrary.sType != 0;
++    toEnable.fSamplerYcbcrConversion = fSamplerYcbcrConversion.sType != 0;
+     toEnable.fRGBA10x6Formats = fRGBA10x6Formats.sType != 0;
+     toEnable.fSynchronization2 = fSynchronization2.sType != 0;
+     toEnable.fDynamicRendering = fDynamicRendering.sType != 0;

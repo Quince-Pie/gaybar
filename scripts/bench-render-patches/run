@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+usage() {
+  cat <<'HELP'
+Usage: run REPOSITORY STATIC_ARCHIVE OUT_DIR [check|build|timing] [matrix arguments...]
+Create a private build directory below OUT_DIR. C23, a compiler compatible with the
+archive, GNU patch, Python 3 and Linux CPU affinity are required. Set CC and PYTHON
+to override executable paths.
+Examples:
+  run . build/gcc-mold-release/libgaybar.a /tmp/overlay check
+  run . build/gcc-mold-release/libgaybar.a /tmp/overlay timing --cpu 6 --blocks 7 --reps 97 --seed 97067 --variants master flat ranked production
+HELP
+}
+if [[ $# -lt 3 ]];then usage >&2;exit 2;fi
+root=$(realpath "$1");archive=$(realpath "$2");out=$(realpath -m "$3");mode=${4:-check}
+shift 3
+if [[ $# -gt 0 ]];then shift;fi
+base=$(cd "$(dirname "$0")" && pwd)
+cc=${CC:-cc};py=${PYTHON:-python3}
+mkdir -p "$out/bins"
+"$py" "$base/prepare.py" "$root" "$out/sources" "$base/alternatives"
+flags=(-std=c23 -D_GNU_SOURCE -UNDEBUG -O3 -ffunction-sections -fdata-sections -I"$base" -I"$root/src" -I"$root/src/render" -isystem "$root/vendor")
+read -r -a text_links <<<"$("${PKG_CONFIG:-pkg-config}" --libs gaybar-simdutf)"
+links=(-Wl,--gc-sections "$archive" "${text_links[@]}" -lm)
+build_one() {
+    local flavor=$1 source=$2 target=$3
+    shift 3
+    local dir=$out/sources/$flavor
+    local extra=()
+    if [[ -f "$dir/protocol.h" ]];then extra=(-include "$dir/protocol.h");fi
+    case $flavor in
+        flat) extra+=(-DLEAF_SHIFT=63 -DRADIX_DELTAS);;
+        binary) extra+=(-DLEAF_SHIFT=6);;
+        radix) extra+=(-DLEAF_SHIFT=6 -DRADIX_DELTAS);;
+        ranked) extra+=(-DLEAF_SHIFT=6 -DRADIX_DELTAS -DRANK_LEAVES);;
+        small) extra+=(-DLEAF_SHIFT=4 -DRADIX_DELTAS -DRANK_LEAVES);;
+    esac
+    "$cc" "${flags[@]}" "${extra[@]}" "-DGSP_SERVICE_FILE=\"$dir/service.c\"" "$@" "$base/$source" "${links[@]}" -o "$out/bins/$target"
+}
+if [[ ${GSP_CONSUMER:-getters} == paint ]];then flags+=(-DGSP_FRAME_ITEM);fi
+if [[ $mode == check ]];then
+    for flavor in master flat binary radix ranked small;do
+        if [[ $flavor == master ]];then ctl=semantics.c;else ctl=semantics-candidate.c;fi
+        build_one "$flavor" "$ctl" "$flavor-semantics"
+        "$out/bins/$flavor-semantics"
+    done
+    build_one master random-control.c original-random
+    build_one production random-control.c production-random -DCONTENDER
+    build_one production mixed-budget.c mixed-budget
+    build_one production bounds-fault.c bounds-fault -DGSP_TRACE_ALLOC
+    "$out/bins/original-random" 1234
+    "$out/bins/production-random" 1234
+    "$out/bins/production-random" 359111 0
+    "$out/bins/mixed-budget"
+    "$out/bins/bounds-fault"
+    exit 0
+fi
+if [[ $mode != build && $mode != timing && $mode != resource ]];then usage >&2;exit 2;fi
+for flavor in master flat binary radix ranked small final final16 ordered ordered16 hybrid hybrid16 domain16 adaptive packed production;do
+  if [[ $flavor == master ]];then target=masterbench;else target=$flavor-bench;fi
+  more=();if [[ $mode == resource ]];then more=(-DGSP_TRACE_ALLOC);target=$flavor-resource;fi
+  build_one "$flavor" bench.c "$target" "${more[@]}"
+done
+if [[ $mode == timing ]];then
+  matrix=matrix.py; if [[ ${GSP_PAYLOAD_SWEEP:-0} == 1 ]];then matrix=payload-matrix.py;fi
+  "$py" "$base/$matrix" --bin-dir "$out/bins" --output "$out/results" "$@"
+fi

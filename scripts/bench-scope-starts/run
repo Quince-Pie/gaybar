@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 4 ]];then
+    echo "usage: run ROOT ARCHIVE OUT check|build|timing [NAME SEED --cpu CPU --variants NAME ...]" >&2
+    exit 2
+fi
+root=$(realpath "$1"); archive=$(realpath "$2"); out=$(realpath -m "$3"); mode=$4
+shift 4
+base=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$out"
+flags=(-std=c23 -D_GNU_SOURCE -UNDEBUG -O3 -ffunction-sections -fdata-sections -I"$root/src" -I"$root/src/broker" -isystem "$root/vendor")
+cc=${CC:-cc}
+if [[ $mode == check ]];then
+    text_libs=$("${PKG_CONFIG:-pkg-config}" --libs gaybar-simdutf openssl)
+    read -r -a libs <<< "$text_libs"
+    "$cc" "${flags[@]}" "$base/contract.c" "$root/src/system/paths.c" -Wl,--gc-sections "$archive" "${libs[@]}" -lm -o "$out/contract"
+    "$out/contract"
+    exit
+fi
+if [[ $mode != build && $mode != timing ]];then exit 2;fi
+"${PYTHON:-python3}" "$base/prepare.py" "$root" "$out/variants"
+for variant in production fifo rb append successor deque both; do
+    policy=0; source=$root/src/broker/scopes.c
+    case $variant in
+        fifo) policy=1;; rb) policy=2;; production) ;;
+        *) source="$out/variants/$variant/scopes.c";;
+    esac
+    "$cc" "${flags[@]}" -DQUEUE_POLICY=$policy "-DSCOPES_IMPLEMENTATION=\"$source\"" \
+        "$base/bench.c" -Wl,--gc-sections -o "$out/$variant-bench"
+done
+if [[ $mode == timing ]];then "${PYTHON:-python3}" "$base/matrix.py" "$out" "$@";fi

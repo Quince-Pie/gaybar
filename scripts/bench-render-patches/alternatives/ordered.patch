@@ -1,0 +1,295 @@
+--- service.c
++++ service.c
+@@ -1,5 +1,6 @@
+ #include "service.h"
+ #include "api.h"
++#include "protocol.h"
+ #include "protocol/utf8.h"
+ #include "scene/hit.h"
+ #include "scene/image.h"
+@@ -65,7 +66,7 @@
+     } domains[3];
+     uint32_t text_count, visual_count, scroll_count;
+     uint32_t packed_styles;
+-    uint8_t packed_mask, owned_mask, text_shift;
++    uint8_t packed_mask, owned_mask;
+     bool wide_visual;
+ };
+
+@@ -1853,7 +1854,6 @@
+     enum { STACK_REFS = 32 };
+     struct incoming inline_refs[STACK_REFS], *allocated_refs = nullptr;
+     struct overlay_packet packet = {.bytes = bytes, .length = length};
+-    uint64_t wire_text_bytes = 0;
+     bool followers = false;
+     uint64_t previous[DOMAIN_COUNT] = {};
+     uint32_t new_dirty_text_n = 0;
+@@ -1886,7 +1886,6 @@
+                 goto fail;
+             }
+             ++packet.counts[TEXT_ROWS];
+-            wire_text_bytes += op->text.length;
+             break;
+         case GB_PATCH_BG:
+             if (op->node >= in->count) {
+@@ -1950,41 +1949,40 @@
+         }
+     }
+
+-    /* An existing text directory keeps its key partition across immutable versions. */
+-    packet.text_shift =
+-        old_p && old_p->text_count ? old_p->text_shift
+-        : packet.counts[TEXT_ROWS] &&
+-                wire_text_bytes >= (uint64_t)packet.counts[TEXT_ROWS] * GB_LARGE_TEXT_BYTES
+-            ? GB_LARGE_TEXT_SHIFT
+-            : GB_OVERLAY_SHIFT;
+     size_t n = (size_t)packet.counts[0] + packet.counts[1] + packet.counts[2], np_alloc = 0,
+            old_credit = 0;
+     bool need_overlay = n != 0;
+     /* Small updates need no heap index. A constrained workspace can always replay the
+      * immutable input by occupied 64-node ranges. */
+     size_t work = s->work_limit - s->work_used;
+-    bool use_index = n > 1 && (n <= STACK_REFS || n <= work / sizeof(struct incoming));
+-    struct incoming *refs = use_index && n <= STACK_REFS ? inline_refs : nullptr;
+-    if (use_index && !refs) {
+-        allocated_refs = malloc(n * sizeof(*refs));
++    size_t indexed = 0;
++    for (unsigned d = 0; d < DOMAIN_COUNT; d++)
++        if (packet.unordered[d])
++            indexed += packet.counts[d];
++    struct incoming *refs = indexed <= STACK_REFS ? inline_refs : nullptr;
++    if (!refs && indexed <= work / sizeof(*refs)) {
++        allocated_refs = malloc(indexed * sizeof(*refs));
+         refs = allocated_refs;
+         if (refs)
+-            work -= n * sizeof(*refs);
+-    }
+-    if (refs) {
+-        packet.refs[0] = refs;
+-        packet.refs[1] = refs + packet.counts[0];
+-        packet.refs[2] = packet.refs[1] + packet.counts[1];
++            work -= indexed * sizeof(*refs);
++    }
++    if (indexed && refs) {
+         uint32_t index[DOMAIN_COUNT] = {};
++        struct incoming *cursor = refs;
++        for (unsigned d = 0; d < DOMAIN_COUNT; d++)
++            if (packet.unordered[d]) {
++                packet.refs[d] = cursor;
++                cursor += packet.counts[d];
++            }
+         for (uint32_t at = GB_RENDER_PATCH_BYTES; at < length;) {
+             uint32_t start = at;
+             struct gb_render_patch_op op = validated_op(&packet, at, &at);
+             unsigned d = op_domain(op.kind);
+-            if (d < DOMAIN_COUNT)
++            if (d < DOMAIN_COUNT && packet.refs[d])
+                 packet.refs[d][index[d]++] = (struct incoming){op.node, start};
+         }
+         for (unsigned d = 0; d < DOMAIN_COUNT; d++)
+-            if (packet.unordered[d])
++            if (packet.refs[d])
+                 order_refs(packet.refs[d], packet.counts[d], work);
+     }
+     size_t dirty_grow_bytes = 0, dirty_minimum = 0;
+--- patch_overlay_private.h
++++ patch_overlay_private.h
+@@ -1,10 +1,6 @@
+ /* Immutable GSP overlay directories. Occupancy bit rank identifies an entry in a packed leaf. */
+-enum { GB_OVERLAY_SHIFT = 6, GB_LARGE_TEXT_SHIFT = 4, GB_LARGE_TEXT_BYTES = 1024 };
++enum { GB_OVERLAY_SHIFT = 6 };
+ enum domain { TEXT_ROWS, VISUAL_ROWS, SCROLL_ROWS, DOMAIN_COUNT };
+-static inline unsigned domain_shift(unsigned d, unsigned text_shift)
+-{
+-    return d == TEXT_ROWS ? text_shift : GB_OVERLAY_SHIFT;
+-}
+ struct incoming {
+     uint64_t key;
+     uint32_t op;
+@@ -23,7 +19,7 @@
+ }
+ static const void *row_at(const struct overlay_leaf *l, unsigned d, uint32_t i)
+ {
+-    return (const unsigned char *)(l + 1) + (size_t)i * row_bytes(d);
++    return (const unsigned char *)(l+1)+(size_t)i*row_bytes(d);
+ }
+ struct packed_visual {
+     uint64_t node;
+@@ -200,7 +196,7 @@
+     if (!h)
+         return nullptr;
+     uint32_t lo = 0, hi = h->count;
+-    uint64_t prefix = node >> domain_shift(d, p->text_shift);
++    uint64_t prefix = node >> GB_OVERLAY_SHIFT;
+     if (h->dense) {
+         uint64_t start = h->slots[0].key;
+         if (prefix < start || prefix - start >= h->count)
+@@ -241,7 +237,6 @@
+     uint32_t length, counts[DOMAIN_COUNT];
+     struct incoming *refs[DOMAIN_COUNT];
+     bool unordered[DOMAIN_COUNT];
+-    uint8_t text_shift;
+ };
+ static struct gb_render_patch_op validated_op(const struct overlay_packet *p, uint32_t offset,
+                                               uint32_t *next)
+@@ -331,24 +326,20 @@
+         if (it->reverse ? it->at == 0 : it->at == n)
+             return false;
+         uint32_t at = it->at;
+-        uint64_t key = a[it->reverse ? at - 1 : at].key >>
+-                       domain_shift(it->domain, it->packet->text_shift),
+-                 mask = 0;
++        uint64_t key = a[it->reverse ? at - 1 : at].key >> GB_OVERLAY_SHIFT, mask = 0;
+         if (it->reverse) {
+             it->end = at;
+             do {
+                 at--;
+                 mask |= UINT64_C(1) << (a[at].key & 63);
+-            } while (at &&
+-                     a[at - 1].key >> domain_shift(it->domain, it->packet->text_shift) == key);
++            } while (at && a[at - 1].key >> GB_OVERLAY_SHIFT == key);
+             it->begin = at;
+         } else {
+             it->begin = at;
+             do {
+                 mask |= UINT64_C(1) << (a[at].key & 63);
+                 at++;
+-            } while (at < n &&
+-                     a[at].key >> domain_shift(it->domain, it->packet->text_shift) == key);
++            } while (at < n && a[at].key >> GB_OVERLAY_SHIFT == key);
+             it->end = at;
+         }
+         it->started = true;
+@@ -366,7 +357,7 @@
+             struct gb_render_patch_op op = validated_op(p, at, &at);
+             if (op_domain(op.kind) != it->domain)
+                 continue;
+-            uint64_t next = op.node >> domain_shift(it->domain, it->packet->text_shift);
++            uint64_t next = op.node >> GB_OVERLAY_SHIFT;
+             if (found && next != key) {
+                 at = start;
+                 break;
+@@ -394,7 +385,7 @@
+         struct gb_render_patch_op op = validated_op(p, at, &at);
+         if (op_domain(op.kind) != it->domain)
+             continue;
+-        uint64_t key = op.node >> domain_shift(it->domain, it->packet->text_shift);
++        uint64_t key = op.node >> GB_OVERLAY_SHIFT;
+         if (it->started && (it->reverse ? key >= it->prefix : key <= it->prefix))
+             continue;
+         if (!found || (it->reverse ? key > best : key < best)) {
+@@ -419,8 +410,7 @@
+     unsigned ord =
+         it->reverse ? 63u - stdc_leading_zeros(it->occupied) : stdc_trailing_zeros(it->occupied);
+     it->occupied &= ~(UINT64_C(1) << ord);
+-    *node = (it->prefix << domain_shift(it->domain, it->packet->text_shift)) |
+-            (ord & ((1u << domain_shift(it->domain, it->packet->text_shift)) - 1));
++    *node = (it->prefix << GB_OVERLAY_SHIFT) | (ord & ((1u << GB_OVERLAY_SHIFT) - 1));
+     return true;
+ }
+
+@@ -527,7 +517,7 @@
+     } else if (d == VISUAL_ROWS) {
+         struct patch_visual_entry *v = destination;
+         if (v->visual) {
+-            store_visual(*payload, v->visual);
++            store_visual(*payload,v->visual);
+             v->visual = (const void *)*payload;
+             *payload += sizeof(struct gb_visual_style);
+         }
+@@ -592,7 +582,7 @@
+             *w = (struct wide_packed_visual){
+                 .node = v->node, .background = v->background, .has_visual = v->has_visual};
+             if (v->visual)
+-                store_visual(&w->visual, v->visual);
++                store_visual(&w->visual,v->visual);
+             else if (v->has_visual)
+                 w->visual = gb_visual_style_default();
+         } else {
+@@ -602,7 +592,7 @@
+                                         : !v->visual   ? 1u
+                                                        : 2u + b->style++};
+             if (v->visual) {
+-                store_visual(b->payload, v->visual);
++                store_visual(b->payload,v->visual);
+                 b->payload += sizeof(struct gb_visual_style);
+             }
+         }
+@@ -639,8 +629,8 @@
+             if (!l)
+                 return -ENOMEM;
+             *l = (struct overlay_leaf){.refs = 1, .bytes = size, .occupied = mask, .count = count};
+-            unsigned char *data = (void *)(l + 1);
+-            unsigned char *payload = data + (size_t)count * row_bytes(d);
++            unsigned char *data=(void*)(l+1);
++            unsigned char *payload=data+(size_t)count*row_bytes(d);
+             for (uint32_t i = 0; i < count; i++)
+                 write_row(d, data + (size_t)i * row_bytes(d), rows + (size_t)i * row_bytes(d),
+                           &payload);
+@@ -673,9 +663,9 @@
+     uint32_t oi = 0;
+     while (oi < old_count || changes) {
+         uint64_t old_prefix = oi == old_count ? UINT64_MAX
+-                              : packed        ? row_key(prior_rows + (size_t)oi * stride) >>
+-                                             domain_shift(d, packet->text_shift)
+-                                       : prev->slots[oi].key;
++                              : packed
++                                  ? row_key(prior_rows + (size_t)oi * stride) >> GB_OVERLAY_SHIFT
++                                  : prev->slots[oi].key;
+         uint64_t new_prefix = changes ? it.prefix : UINT64_MAX,
+                  prefix = old_prefix < new_prefix ? old_prefix : new_prefix;
+         uint32_t old_begin = oi, old_n = 0;
+@@ -684,8 +674,8 @@
+             if (packed) {
+                 do
+                     oi++;
+-                while (oi < old_count && (row_key(prior_rows + (size_t)oi * stride) >>
+-                                          domain_shift(d, packet->text_shift)) == prefix);
++                while (oi < old_count &&
++                       (row_key(prior_rows + (size_t)oi * stride) >> GB_OVERLAY_SHIFT) == prefix);
+                 old_n = oi - old_begin;
+             } else {
+                 prior = prev->slots[oi++].leaf;
+@@ -694,20 +684,20 @@
+         }
+         if (new_prefix != prefix && prior) {
+             size_t extra = prior->bytes - sizeof(*prior) - (size_t)prior->count * rs;
+-            int r = visit_group(d, prefix, prior, true, unique, (const unsigned char *)(prior + 1),
+-                                prior->count, prior->occupied, extra, plan, build);
++            int r = visit_group(d, prefix, prior, true, unique, (const unsigned char *)(prior+1), prior->count,
++                                prior->occupied, extra, plan, build);
+             if (r)
+                 return r;
+             continue;
+         }
+         union overlay_rows storage;
+-        unsigned char *rows = d == TEXT_ROWS     ? (void *)&storage.text
++        unsigned char *rows = d == TEXT_ROWS ? (void *)&storage.text
+                               : d == VISUAL_ROWS ? (void *)&storage.visual
+                                                  : (void *)&storage.scroll;
+         uint64_t mask = 0;
+         if (prior && (prior->occupied & (prior->occupied + 1)) == 0) {
+             mask = prior->occupied;
+-            memcpy(rows, (const unsigned char *)(prior + 1), (size_t)prior->count * rs);
++            memcpy(rows, (const unsigned char *)(prior+1), (size_t)prior->count * rs);
+         } else
+             for (uint32_t j = 0; j < old_n; j++) {
+                 const void *src =
+@@ -732,8 +722,7 @@
+                               end = packet->unordered[d] ? packet->length : it.end;
+                      at < end;) {
+                     struct gb_render_patch_op op = validated_op(packet, at, &at);
+-                    if (op_domain(op.kind) == d &&
+-                        op.node >> domain_shift(d, packet->text_shift) == prefix)
++                    if (op_domain(op.kind) == d && op.node >> GB_OVERLAY_SHIFT == prefix)
+                         apply_group_op(d, rows, &mask, &op, img, rev);
+                 }
+             changes = next_delta_group(&it);
+@@ -865,7 +854,6 @@
+     if (!p)
+         return -ENOMEM;
+     p->references = 1;
+-    p->text_shift = packet->text_shift;
+     p->storage_refs = 1;
+     p->own_bytes = own;
+     p->packed_mask = mask | borrow;

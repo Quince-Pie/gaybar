@@ -1,0 +1,61 @@
+--- a/src/artifact/cache.c
++++ b/src/artifact/cache.c
+@@ -39 +39 @@
+-    do {
++    do
+@@ -41 +41 @@
+-    } while (result < 0 && errno == EINTR);
++    while (result < 0 && errno == EINTR);
+@@ -64,3 +64,2 @@
+-    if (fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+-        current.st_dev == damaged->st_dev && current.st_ino == damaged->st_ino &&
+-        owned_file(&current))
++    if ( fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
++        current.st_dev == damaged->st_dev && current.st_ino == damaged->st_ino && owned_file(&current))
+@@ -217 +216 @@
+-    int guard = -1;
++    int namespace = -1;
+@@ -226,4 +225,3 @@
+-    /* A link into a vacant name can only increase the size an admission scan sees. */
+-    guard = locked_directory(directory, LOCK_SH);
+-    if (guard < 0) {
+-        result = guard;
++    namespace = locked_directory(directory, LOCK_SH);
++    if (namespace < 0) {
++        result = namespace;
+@@ -236,12 +234 @@
+-    if (errno != EEXIST) {
+-        result = -errno;
+-        goto done;
+-    }
+-    /* Replacing a name can shrink it. Serialize replacement with admission and deletion. */
+-    result = acquire_lock(guard, LOCK_EX);
+-    if (result < 0)
+-        goto done;
+-    result = acquire_lock(temporary, LOCK_EX | LOCK_NB);
+-    if (result < 0)
+-        goto done;
+-    if (fstat(temporary, &info) < 0) {
++    if (errno != EEXIST || flock(temporary, LOCK_EX | LOCK_NB) < 0 || fstat(temporary, &info) < 0) {
+@@ -266 +253 @@
+-    if (guard >= 0 && close(guard) < 0 && !result)
++    if (namespace >= 0 && close(namespace) < 0 && !result)
+@@ -270 +257 @@
+-    /* Synchronize directory metadata after releasing the namespace. */
++    /* File contents reach stable storage before link; the visible directory entry follows. */
+@@ -392,3 +379 @@
+-    /* Shared owners can only introduce names. Every artifact present at entry remains
+-     * visible with the same size for this pass, so a below-quota result is exact there. */
+-    result = acquire_lock(scan_fd, LOCK_SH);
++    result = acquire_lock(scan_fd, LOCK_EX);
+@@ -410 +395 @@
+-    /* A few sparse files can exceed UINT64_MAX even though every size fits in off_t. */
++    /* An accepted 64-bit directory can contain several large sparse regular files. */
+@@ -436,5 +421,2 @@
+-                /* The set may have grown, and flock conversion may release the shared lock.
+-                 * Rank the complete current namespace after acquiring exclusive ownership. */
+-                result = acquire_lock(scan_fd, LOCK_EX);
+-                if (result < 0)
+-                    break;
++                /* The cheap common pass retains no directory entries or inode references.
++                 * A destructive pass allocates and ranks a stable namespace under exclusion. */

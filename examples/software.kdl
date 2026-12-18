@@ -1,0 +1,69 @@
+/- kdl-version 2
+
+// Activatable software-SDR implementation example:
+//   gaybar check examples/software.kdl --output DP-1 --winners
+//   gaybar run --software-sdr examples/software.kdl
+schema 1
+
+runtime renderer=skia-software-sdr
+
+theme {
+    font_size 14.0
+    font_hinting slight
+    text_antialiasing grayscale
+    foreground "#eaf0f8"
+    background "#161a22"
+    font_family Inter "Noto Sans" "Noto Color Emoji"
+}
+
+provider cpu module="bundle:modules/cpu.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/stat" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider memory module="bundle:modules/memory.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/meminfo" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+view main layout=row {
+    style gap=20 align=center {
+        padding 0 12
+    }
+    text {
+        source provider=cpu table=cpu row=0
+        parts {
+            - text="CPU "
+            - column=busy format=percent precision=0 fallback="—"
+            - stale=" !"
+        }
+    }
+    text {
+        source provider=memory table=summary row=0
+        parts {
+            - text="Memory "
+            - column=used format=iec fallback="—"
+            - text=" / "
+            - column=total format=iec fallback="—"
+            - stale=" !"
+        }
+    }
+}
+
+output view=main edge=top height=32 exclusive_zone=height color_policy=sdr-managed scale=compositor

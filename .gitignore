@@ -1,0 +1,11 @@
+/build/
+/compile_commands.json
+/result
+/result-*
+/.direnv/
+*.tracy
+__pycache__/
+/.ruff_cache/
+/src/config/templates/guest/workspace.ext4
+
+/examples/guest/workspace.ext4

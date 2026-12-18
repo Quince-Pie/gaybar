@@ -1,0 +1,267 @@
+/- kdl-version 2
+
+schema 1
+
+runtime renderer=skia-software-sdr
+
+theme font_size=14 foreground="#eaf0f8" background="#203040" {
+    (array)font_family "Noto Sans"
+    tokens {
+        popup_bg "#17222efa"
+        border "#31455c"
+        hover_bg "#ffffff18"
+        active_bg "#ffffff28"
+        muted "#9eb0c4"
+    }
+}
+
+provider tray module="bundle:modules/tray.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    limits {
+        memory_pages 512
+        pending_events 32
+        input_bytes "1MiB"
+        output_bytes "1MiB"
+        startup_timeout "40s"
+        call_timeout "5s"
+    }
+    grants {
+        bus kind=bus {
+            config bus=session service=status-notifier menus=#true receive_bytes="256KiB" send_bytes="4KiB"
+        }
+        schedule kind=timer {
+            config minimum_period="1ms"
+        }
+        pixels kind=image-decode {
+            config allocation_bytes="8MiB" worker_bytes="8MiB" files=128 chunk_bytes="32KiB"
+        }
+    }
+}
+
+view tray_menu_popup layout=scroll {
+    style {
+        width max-content
+        height max-content
+        min_width 152
+        max_width 320
+        max_height 380
+        background "${popup_bg}"
+        border_width 1
+        border_color "${border}"
+        border_radius 9
+        overflow scroll
+        padding 5 5
+    }
+    column {
+        style gap=2
+        repeat {
+            source provider=tray table=menu_items
+            column {
+                row when=is_separator {
+                    style height=1 background="${border}" {
+                        margin 3 6
+                    }
+                    (array)children
+                }
+                row when=interactive cursor=pointer {
+                    style align=center gap=8 border_radius=5 transition_duration="75ms" {
+                        padding 5 9
+                        hover background="${hover_bg}"
+                        active background="${active_bg}"
+                        (array)transition_property background
+                    }
+                    actions {
+                        click provider=tray action=menu-click close_popup=closes_menu {
+                            source provider=tray table=menu_items row=current
+                            args close=#true {
+                                registration {
+                                    @cell field=registration {
+                                        source provider=tray table=menu row=0
+                                    }
+                                }
+                                id @cell=id
+                                revision @cell=revision
+                            }
+                        }
+                    }
+                    image {
+                        when field=has_icons {
+                            source provider=tray table=menu row=0
+                        }
+                        source provider=tray table=menu_items row=current
+                        config column=icon representation=auto
+                        style width=16 height=16
+                    }
+                    text {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=display_label fallback="—"
+                        }
+                        style flex=1 max_lines=1
+                    }
+                    text when=shortcut {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=shortcut fallback=""
+                        }
+                        style foreground="${muted}" font_size=11
+                    }
+                    text when=has_submenu {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=submenu_arrow fallback=""
+                        }
+                        style foreground="${muted}" font_size=11
+                    }
+                }
+                row when=disabled_item cursor=default {
+                    style align=center gap=8 opacity=0.45 {
+                        padding 5 9
+                    }
+                    image {
+                        when field=has_icons {
+                            source provider=tray table=menu row=0
+                        }
+                        source provider=tray table=menu_items row=current
+                        config column=icon representation=auto
+                        style width=16 height=16
+                    }
+                    text {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=display_label fallback="—"
+                        }
+                        style flex=1 max_lines=1
+                    }
+                    text when=shortcut {
+                        source provider=tray table=menu_items row=current
+                        parts {
+                            - column=shortcut fallback=""
+                        }
+                        style foreground="${muted}" font_size=11
+                    }
+                }
+            }
+        }
+    }
+}
+
+view item layout=row cursor=pointer {
+    style align=center gap=6 transition_duration="75ms" {
+        hover foreground="#ffffff"
+        active opacity=0.85
+        transition_property foreground opacity
+    }
+    actions {
+        wheel provider=tray action=scroll {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                axis @event=axis
+                delta @event=value
+            }
+        }
+        primary-press popup=tray_menu_popup row=current size=auto anchor=auto gravity=auto grab=#true {
+            when field=primary_opens_menu {
+                source provider=tray table=tray_items row=current
+            }
+            ready_when field=ready {
+                source provider=tray table=menu row=0
+            }
+            open_while field=open {
+                source provider=tray table=menu row=0
+            }
+            on_open provider=tray action=menu-open {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                    x @event=screen_x
+                    y @event=screen_y
+                    token @event=activation_token
+                }
+            }
+            on_close provider=tray action=menu-close {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                }
+            }
+        }
+        click provider=tray action=activate {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                x @event=screen_x
+                y @event=screen_y
+                token @event=activation_token
+            }
+        }
+        middle-click provider=tray action=secondary-activate {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                x @event=screen_x
+                y @event=screen_y
+                token @event=activation_token
+            }
+        }
+        secondary-press popup=tray_menu_popup row=current size=auto anchor=auto gravity=auto grab=#true {
+            when field=has_menu {
+                source provider=tray table=tray_items row=current
+            }
+            ready_when field=ready {
+                source provider=tray table=menu row=0
+            }
+            open_while field=open {
+                source provider=tray table=menu row=0
+            }
+            on_open provider=tray action=menu-open {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                    x @event=screen_x
+                    y @event=screen_y
+                    token @event=activation_token
+                }
+            }
+            on_close provider=tray action=menu-close {
+                source provider=tray table=tray_items row=current
+                args {
+                    registration @cell=registration
+                }
+            }
+        }
+        secondary-click provider=tray action=context-menu {
+            source provider=tray table=tray_items row=current
+            args {
+                registration @cell=registration
+                x @event=screen_x
+                y @event=screen_y
+                token @event=activation_token
+            }
+        }
+    }
+    image {
+        source provider=tray table=tray_items row=current
+        config column=icon_pixmap representation=auto
+        style width=16 height=16
+    }
+    text {
+        source provider=tray table=tray_items row=current
+        parts {
+            - column=title fallback=""
+        }
+    }
+}
+
+view main layout=row {
+    style gap=12 align=center {
+        padding 0 12
+    }
+    repeat {
+        source provider=tray table=tray_items
+        use item
+    }
+}
+
+output view=main edge=top height=31 exclusive_zone=height scale=compositor

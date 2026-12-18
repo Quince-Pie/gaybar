@@ -1,0 +1,31 @@
+--- a/src/codec/SkPngCodec.cpp
++++ b/src/codec/SkPngCodec.cpp
+@@ -24,6 +24,7 @@
+ #include "include/private/SkTemplates.h"
+ #include "modules/skcms/skcms.h"
+ #include "src/codec/SkCodecPriv.h"
++#include "src/codec/SkParseEncodedOrigin.h"
+ #include "src/codec/SkPngCompositeChunkReader.h"
+ #include "src/codec/SkPngPriv.h"
+ #include "src/codec/SkSwizzler.h"
+@@ -924,3 +925,10 @@
+-// TODO(https://crbug.com/390707316): Consider adding handling of eXIF chunks
+-// for parity with Blink.
+-constexpr SkEncodedOrigin kDefaultEncodedOrigin = kTopLeft_SkEncodedOrigin;
++static SkEncodedOrigin png_origin(void* png, void* info) {
++    png_uint_32 length = 0;
++    png_bytep bytes = nullptr;
++    SkEncodedOrigin origin = kTopLeft_SkEncodedOrigin;
++    if (png_get_eXIf_1(static_cast<png_structp>(png), static_cast<png_infop>(info),
++                       &length, &bytes)) {
++        SkParseEncodedOrigin(bytes, length, &origin);
++    }
++    return origin;
++}
+@@ -935,5 +943,5 @@
+         : SkPngCodecBase(std::move(encodedInfo),
+                          std::move(stream),
+-                         kDefaultEncodedOrigin,
++                         png_origin(png_ptr, info_ptr),
+                          std::move(chunkReader),
+                          std::move(gainmapStream),

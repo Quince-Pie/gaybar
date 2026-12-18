@@ -1,0 +1,91 @@
+/- kdl-version 2
+
+schema 1
+
+runtime renderer=skia-graphite-vulkan
+
+theme font_size=14 foreground="#eaf0f8" background="#161a22" {
+    font_family "Noto Sans" "Noto Color Emoji"
+}
+
+provider cpu module="bundle:modules/cpu.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/stat" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider memory module="bundle:modules/memory.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns
+    config interval="1s"
+    grants {
+        stats kind=snapshot {
+            config path="/proc/meminfo" max_bytes="1MiB"
+        }
+        schedule kind=timer {
+            config minimum_period="100ms"
+        }
+    }
+}
+
+provider clock module="bundle:modules/datetime.wasm" scope=global start=on-demand {
+    imports bar.calendar
+    config sampling=frame {
+        formats {
+            utc locale=en-GB zone=UTC pattern="HH:mm:ss 'UTC'"
+        }
+    }
+    grants {
+        time kind=clock {
+            config allocation_bytes="4KiB"
+        }
+        changes kind=clock {
+            config allocation_bytes="4KiB"
+        }
+        frames kind=frame {
+            config allocation_bytes="1MiB" max_bytes="64KiB"
+        }
+    }
+}
+
+view main layout=row {
+    style align=center gap=20 {
+        padding 0 12
+    }
+    text {
+        source provider=cpu table=cpu row=0
+        parts {
+            - text="CPU "
+            - column=busy format=percent precision=0 fallback="—"
+        }
+    }
+    text {
+        source provider=memory table=summary row=0
+        parts {
+            - text="Memory "
+            - column=used format=iec fallback="—"
+        }
+    }
+    text {
+        source provider=clock table=utc row=0
+        parts {
+            - column=text fallback="—"
+        }
+    }
+}
+
+output {
+    view main
+    height 32
+    edge top
+    exclusive_zone height
+    scale compositor
+    render_node auto
+    sample_node auto
+}

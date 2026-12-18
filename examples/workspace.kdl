@@ -1,0 +1,186 @@
+/- kdl-version 2
+
+// Interactive RV64GC Linux 6.18 workspace surface (full-panel mode):
+//   gaybar run examples/workspace.kdl
+// Or stage an isolated directory with standalone CLI runner support:
+//   nix run .#workspace-lab -- init /tmp/gaybar-ws
+//   gaybar run /tmp/gaybar-ws/gaybar.kdl
+// See examples/workspace-popup.kdl for the 32px status bar + grabbed terminal popup layout.
+schema 1
+
+runtime renderer=skia-software-sdr
+
+theme font_size=13 foreground="#ecf0f4" background="#171b20" {
+    font_family "Noto Sans Mono" "Noto Sans"
+    tokens hover_bg="#ffffff18" active_bg="#ffffff28" hover_fg="#7dcfff"
+}
+
+provider workspace module="bundle:modules/linux-rv64.wasm" scope=global start=on-demand {
+    imports bar.monotonic_ns bar.entropy
+    config guest_memory="256MiB" columns=80 rows=24 scrollback_bytes="4MiB" publish_interval="33ms"
+    limits {
+        cpu_share 0.5
+        slice_target "2ms"
+        shutdown_grace "45s"
+        memory_pages 8192
+        input_bytes "272KiB"
+        output_bytes "256KiB"
+        model_bytes "4MiB"
+        pending_events 8
+        startup_timeout "90s"
+        call_timeout "10s"
+    }
+    grants {
+        disk kind=block {
+            config {
+                path "guest/workspace.ext4"
+                seed "bundle:workspace/workspace.ext4"
+                writable #true
+                chunk_bytes "64KiB"
+            }
+        }
+        firmware kind=asset {
+            config path="bundle:workspace/fw_jump.bin" chunk_bytes="32KiB"
+        }
+        kernel kind=asset {
+            config path="bundle:workspace/Image" chunk_bytes="256KiB"
+        }
+        time kind=clock
+    }
+}
+
+view controls layout=row {
+    style gap=16
+    text {
+        source provider=workspace table=summary row=0
+        parts {
+            - column=phase fallback=""
+        }
+    }
+    text Start cursor=pointer {
+        style transition_duration="75ms" {
+            hover foreground="${hover_fg}"
+            active foreground="#ffffff"
+            (array)transition_property foreground
+        }
+        actions {
+            click provider=workspace action=start
+        }
+    }
+    text Pause cursor=pointer {
+        style transition_duration="75ms" {
+            hover foreground="${hover_fg}"
+            active foreground="#ffffff"
+            (array)transition_property foreground
+        }
+        actions {
+            click provider=workspace action=pause
+        }
+    }
+    text Resume cursor=pointer {
+        style transition_duration="75ms" {
+            hover foreground="${hover_fg}"
+            active foreground="#ffffff"
+            (array)transition_property foreground
+        }
+        actions {
+            click provider=workspace action=resume
+        }
+    }
+    text Copy cursor=pointer {
+        style transition_duration="75ms" {
+            hover foreground="${hover_fg}"
+            active foreground="#ffffff"
+            (array)transition_property foreground
+        }
+        actions {
+            click provider=workspace action=copy_selection
+        }
+    }
+    text "System info" cursor=pointer {
+        style transition_duration="75ms" {
+            hover foreground="${hover_fg}"
+            active foreground="#ffffff"
+            (array)transition_property foreground
+        }
+        actions {
+            click provider=workspace action=input {
+                args text="uname -rm; pwd\r"
+            }
+        }
+    }
+    text "Power off" cursor=pointer {
+        style transition_duration="75ms" {
+            hover foreground="${hover_fg}"
+            active foreground="#ffffff"
+            (array)transition_property foreground
+        }
+        actions {
+            click provider=workspace action=shutdown
+        }
+    }
+}
+
+view main layout=column {
+    actions {
+        text-commit provider=workspace action=input purpose=terminal {
+            args {
+                text @event=text
+            }
+        }
+        key provider=workspace action=key {
+            args {
+                keycode @event=keycode
+                state @event=state
+                keysym @event=keysym
+                modifiers @event=modifiers
+                consumed @event=consumed
+                base_codepoint @event=base_codepoint
+                composing @event=composing
+                text @event=text
+            }
+        }
+    }
+    style {
+        padding 4 6
+    }
+    use controls
+    repeat {
+        source provider=workspace table=console
+        text {
+            source provider=workspace table=console row=current
+            parts {
+                - column=text fallback=""
+            }
+            ime_cursor column=cursor_byte virtual_space=#true
+            style height=17 max_lines=1 ellipsis="" overflow=clip
+        }
+    }
+}
+
+view workspace_bar layout=row {
+    style align=center gap=12 {
+        padding 0 8
+    }
+    text Terminal cursor=pointer {
+        style border_radius=5 transition_duration="75ms" {
+            padding 2 6
+            hover background="${hover_bg}"
+            active background="${active_bg}"
+            (array)transition_property background
+        }
+        actions {
+            press:272 popup=main anchor=auto gravity=auto grab=#true resizable=#true {
+                size 720 440
+            }
+        }
+    }
+    text {
+        source provider=workspace table=summary row=0
+        parts {
+            - column=phase fallback=Starting
+        }
+    }
+}
+
+output view=main keyboard=on-demand edge=top height=440 exclusive_zone=0 scale=compositor

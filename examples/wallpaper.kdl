@@ -1,0 +1,7 @@
+schema 1
+
+wallpaper {
+    output "*" interval="0s" {
+        image "assets/glass-backdrop.png" fit=fill crop=center
+    }
+}

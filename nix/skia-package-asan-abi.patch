@@ -1,0 +1,20 @@
+--- a/include/private/SkASAN.h
++++ b/include/private/SkASAN.h
+@@ -10,10 +10,15 @@
+ 
+ #include <cstddef>
+ 
+-#ifdef __SANITIZE_ADDRESS__
++#if defined(GB_SKIA_PACKAGE_ASAN)
++    // Exported C++ containers must use the layout of the linked archive.
++    #if GB_SKIA_PACKAGE_ASAN
++        #define SK_SANITIZE_ADDRESS 1
++    #endif
++#elif defined(__SANITIZE_ADDRESS__)
+     #define SK_SANITIZE_ADDRESS 1
+ #endif
+-#if !defined(SK_SANITIZE_ADDRESS) && defined(__has_feature)
++#if !defined(GB_SKIA_PACKAGE_ASAN) && !defined(SK_SANITIZE_ADDRESS) && defined(__has_feature)
+     #if __has_feature(address_sanitizer)
+         #define SK_SANITIZE_ADDRESS 1
+     #endif
